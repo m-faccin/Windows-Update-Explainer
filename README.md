@@ -1,1 +1,130 @@
-# Windows-Update-Explainer
+# Windows Update Explainer
+
+A zero-install tool for **Windows 11 stable channel only** (no Insider builds, no Windows 10) that detects the updates installed on a PC and generates a self-contained `report.html` explaining what each KB actually changed, in plain language, with one-click `ms-settings:` deep links to the right Settings pages.
+
+End users configure **nothing**: no API keys, no config files, no accounts. The report-generation path **never calls any API, network, or AI service** — it works fully offline out of the box using the bundled feature database (`app/features.json`). The only optional network action is a silent, best-effort refresh of the feature database from a URL you control, with an automatic silent fallback to the bundled copy on any failure.
+
+A serverless curation pipeline (GitHub Actions, daily) keeps the feature database fresh by reading WinCentral's RSS feed and summarizing new KBs with an LLM you configure server-side. The LLM never runs on end-user machines.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `app/Update-Explainer.ps1` | The end-user app (PowerShell 5.1 compatible). Generates `report.html`. |
+| `app/features.json` | Bundled copy of the feature DB (offline fallback, shipped with the app). |
+| `db/features.json` | Canonical feature database. |
+| `docs/features.json` | Identical copy served over GitHub Pages (the app's optional `$FeatureDbUrl` target). |
+| `ci/Common.psm1` | Single source of truth for all validation gates (ASCII sanitizing, card schema, ms-settings URI regex, unique ids, 250 KB ceiling). |
+| `ci/Curate-Features.ps1` | Local curation pipeline for the maintainer: SCAN / MERGE / VALIDATE. |
+| `ci/CI-Curate.ps1` | Server-side curator (pwsh 7) used by GitHub Actions: RSS discovery + LLM summarization + validation + commit. |
+| `.github/workflows/curate.yml` | Daily 14:00 UTC schedule + manual dispatch; `contents: write`. |
+
+## Usage for end users
+
+1. Download the whole `app/` folder (or the whole repository) to the Windows 11 PC, e.g. `C:\Tools\Windows-Update-Explainer\app\`.
+2. Right-click `Update-Explainer.ps1` and choose **Run with PowerShell** (or run `powershell -ExecutionPolicy Bypass -File .\Update-Explainer.ps1` from a console).
+3. The script detects your Windows version/build and installed KBs, writes `report.html` next to itself, and opens it in your browser.
+
+CLI flags:
+
+- `-Force` — regenerate the report even if nothing changed since the last run.
+- `-Quiet` — no popups and no browser auto-open; log only (`explainer.log`).
+- `-RefreshDb` — re-download the feature DB even if a cached copy exists (only when `$FeatureDbUrl` is set).
+
+Files created next to the script: `report.html`, `explainer.log` (timestamped, append), `state.json` (last-run snapshot used for "new since last run"), and `features.remote.json` (cached remote DB, only if `$FeatureDbUrl` is set).
+
+The report always works offline. If the optional DB refresh fails (offline, URL down, timeout of 8 s), the app silently falls back to the bundled `app/features.json` and says so in the report header. Any hard failure is written to `explainer.log` **and** shown in a visible error popup (unless `-Quiet`).
+
+### Optional: live feature database via `$FeatureDbUrl`
+
+Open `app/Update-Explainer.ps1` and set the single variable near the top:
+
+```powershell
+$FeatureDbUrl = "https://<your-github-username>.github.io/<repo>/features.json"
+```
+
+That is the only place to change. Leave it as `""` (default) for a fully offline, zero-network experience.
+
+## GitHub setup (maintainer)
+
+1. **Secrets and variables** (Settings > Secrets and variables > Actions):
+   - Secret `LLM_API_KEY` — API key for your OpenAI-compatible endpoint.
+   - Variable `LLM_BASE_URL` — e.g. `https://api.openai.com/v1` (any OpenAI-compatible base URL).
+   - Variable `LLM_MODEL` — e.g. `gpt-4o-mini`.
+2. **GitHub Pages**: Settings > Pages > Build and deployment > Source: *Deploy from a branch*, branch `main`, folder `/docs`. The DB is then served at `https://<your-github-username>.github.io/<repo>/features.json` — use exactly that in `$FeatureDbUrl`.
+   - Note: GitHub Pages historically requires a public repository. **If Pages is unavailable for your private repo**, host `docs/features.json` on your own website instead (any static file host) and point `$FeatureDbUrl` at that URL. The app does not care where the file comes from.
+3. **Workflow**: `.github/workflows/curate.yml` runs daily at 14:00 UTC (`cron: '0 14 * * *'`) and on manual dispatch, on `ubuntu-latest` with the preinstalled `pwsh`, with `permissions: contents: write` so it can commit. It never commits an invalid database: everything is validated through `ci/Common.psm1` before writing, and failed KBs are skipped and retried on the next run.
+
+## Curation loop (maintainer, local)
+
+All quality gates live in `ci/Common.psm1` and nowhere else. Both curation scripts import it and throw if it is missing next to the script.
+
+```powershell
+# 1. SCAN: find KBs/versions missing from db/features.json -> inbox.json with candidate source URLs
+.\ci\Curate-Features.ps1
+
+# 2. Paste inbox.json into a chat with an AI, ask for cards.json in the documented schema
+#    (same schema as db/features.json: meta / versions / updates with cards + knownIssues)
+
+# 3. MERGE: sanitize (ASCII), validate, replace-or-add by card id, sync all three copies
+.\ci\Curate-Features.ps1 -MergePath .\cards.json
+
+# 4. VALIDATE: schema + unique ids + ASCII-only + 250 KB ceiling, loudly
+.\ci\Curate-Features.ps1 -ValidateOnly
+```
+
+The CI path (`ci/CI-Curate.ps1`) automates exactly the same steps server-side and produces the identical output format.
+
+## Feature database schema
+
+```json
+{
+  "meta": { "latestAppVersion": "1.1.0", "downloadUrl": "", "changelog": "" },
+  "versions": {
+    "26H2": { "name": "Windows 11 26H2", "notes": "...", "cards": [ "<card>" ] }
+  },
+  "updates": {
+    "KB5127648": { "build": "26300.9711", "date": "2026-10", "cards": [ "<card>" ], "knownIssues": [ "<knownIssue>" ] }
+  }
+}
+```
+
+Card:
+
+```json
+{
+  "id": "unique-kebab-id",
+  "title": "Short title",
+  "summary": "Plain language, max 550 bytes, pure ASCII",
+  "category": "start|shell|settings|apps|security|input|accessibility|misc",
+  "msSettingsUri": "ms-settings:windowsupdate or null",
+  "sourceUrl": "https://...",
+  "gradualRollout": false
+}
+```
+
+Known issue: `{ "title": "...", "detail": "...", "status": "open|mitigated|resolved", "sourceUrl": "https://..." }`
+
+Rules enforced by `ci/Common.psm1` (`Test-Database`, `Test-Card`):
+
+- All curated text is **pure ASCII** (sanitizers map em/en dash to `-`, smart quotes to `'`/`"`, ellipsis to `...`).
+- `msSettingsUri` must be `null` or match `^ms-settings:[a-z0-9\-]+$`.
+- Card ids are unique across the whole database; summaries are at most 550 bytes (UTF-8).
+- The distributed JSON has a hard ceiling of **250 KB** (256000 bytes) — the build fails above it (~53 KB/year of expected growth).
+
+## Data source priority
+
+1. Microsoft Learn "What's new in Windows 11" + Microsoft Support update history / KB articles (authoritative backbone).
+2. WinCentral per-KB articles (plain language; also the RSS feed the CI curator watches).
+3. Windows Latest / Neowin / TechRepublic for version comparisons.
+
+The seed database covers the real October 2026 stable-channel releases: Windows 11 26H2 (enablement package, 8 cards), KB5127648 (Oct 13, 2026) and KB5127936 (Oct 28, 2026 preview).
+
+## Scope and guarantees
+
+- Windows 11 **stable channel only**; the report notes when a non-Windows-11 or Insider build is detected.
+- Annual updates (e.g. 26H2) are enablement packages: the report shows **"what became available"**, not a strict build diff.
+- Uncurated KBs get an auto-generated local stub card linking to the Microsoft KB page, a WinCentral search, and `ms-settings:windowsupdate`.
+- Features in gradual rollout are flagged "may not be visible on your device yet".
+- If `meta.latestAppVersion` in the DB is newer than the app's `$AppVersion`, the report shows a "new version available" card with `downloadUrl` and `changelog`.
+- `Update-Explainer.ps1` and `ci/Curate-Features.ps1` are PowerShell **5.1** compatible; `ci/CI-Curate.ps1` runs on pwsh 7.
