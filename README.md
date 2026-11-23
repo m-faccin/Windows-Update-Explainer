@@ -13,7 +13,7 @@ A serverless curation pipeline (GitHub Actions, daily) keeps the feature databas
 | `app/Update-Explainer.ps1` | The end-user app (PowerShell 5.1 compatible). Generates `report.html`. |
 | `app/features.json` | Bundled copy of the feature DB (offline fallback, shipped with the app). |
 | `db/features.json` | Canonical feature database. |
-| `docs/features.json` | Identical copy served over GitHub Pages (the app's optional `$FeatureDbUrl` target). |
+| `docs/features.json` | Identical copy; published to the public mirror repo by `.github/workflows/publish.yml` and fetched by the app via `$FeatureDbUrl`. |
 | `ci/Common.psm1` | Single source of truth for all validation gates (ASCII sanitizing, card schema, ms-settings URI regex, unique ids, 250 KB ceiling). |
 | `ci/Curate-Features.ps1` | Local curation pipeline for the maintainer: SCAN / MERGE / VALIDATE. |
 | `ci/CI-Curate.ps1` | Server-side curator (pwsh 7) used by GitHub Actions: RSS discovery + LLM summarization + validation + commit. |
@@ -35,15 +35,15 @@ Files created next to the script: `report.html`, `explainer.log` (timestamped, a
 
 The report always works offline. If the optional DB refresh fails (offline, URL down, timeout of 8 s), the app silently falls back to the bundled `app/features.json` and says so in the report header. Any hard failure is written to `explainer.log` **and** shown in a visible error popup (unless `-Quiet`).
 
-### Optional: live feature database via `$FeatureDbUrl`
+### Live feature database via `$FeatureDbUrl`
 
-Open `app/Update-Explainer.ps1` and set the single variable near the top:
+The app ships with `$FeatureDbUrl` pointing at the public mirror repo:
 
 ```powershell
-$FeatureDbUrl = "https://<your-github-username>.github.io/<repo>/features.json"
+$FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json"
 ```
 
-That is the only place to change. Leave it as `""` (default) for a fully offline, zero-network experience.
+That single variable near the top of `app/Update-Explainer.ps1` is the only place to change. Set it to `""` for a fully offline, zero-network experience, or to your own host (e.g. `https://updates.faccin.me/features.json`) if you self-host `docs/features.json`. The fetch has an 8-second timeout and silently falls back to the bundled `app/features.json` on any failure, so the report always works offline.
 
 ## GitHub setup (maintainer)
 
@@ -51,9 +51,12 @@ That is the only place to change. Leave it as `""` (default) for a fully offline
    - Secret `LLM_API_KEY` — API key for your OpenAI-compatible endpoint.
    - Variable `LLM_BASE_URL` — e.g. `https://api.openai.com/v1` (any OpenAI-compatible base URL).
    - Variable `LLM_MODEL` — e.g. `gpt-4o-mini`.
-2. **GitHub Pages**: Settings > Pages > Build and deployment > Source: *Deploy from a branch*, branch `main`, folder `/docs`. The DB is then served at `https://<your-github-username>.github.io/<repo>/features.json` — use exactly that in `$FeatureDbUrl`.
-   - Note: GitHub Pages historically requires a public repository. **If Pages is unavailable for your private repo**, host `docs/features.json` on your own website instead (any static file host) and point `$FeatureDbUrl` at that URL. The app does not care where the file comes from.
-3. **Workflow**: `.github/workflows/curate.yml` runs daily at 14:00 UTC (`cron: '0 14 * * *'`) and on manual dispatch, on `ubuntu-latest` with the preinstalled `pwsh`, with `permissions: contents: write` so it can commit. It never commits an invalid database: everything is validated through `ci/Common.psm1` before writing, and failed KBs are skipped and retried on the next run.
+   - Secret `MIRROR_PAT` — a fine-grained personal access token with **Contents: read and write** on the public mirror repo only. Never commit it; it lives only in repo secrets.
+   - Variable `MIRROR_REPO` — optional; defaults to `m-faccin/WIndows-Update-Explainer_DB`. Set it if your mirror repo has a different name.
+2. **Public mirror repo**: create one public repo (here: `m-faccin/WIndows-Update-Explainer_DB`) that holds only `features.json`. The `publish.yml` workflow pushes `docs/features.json` there on every push to `main` that touches a DB file (including commits made by the daily curator), and on manual dispatch. End users fetch it anonymously from:
+   `https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json`
+   Note: GitHub Pages on a **private** repo requires visitors to log in to GitHub, so it cannot serve end users anonymously. The public mirror repo (or your own host, e.g. `https://updates.faccin.me/features.json`) is the supported path. The app does not care where the file comes from.
+3. **Workflows**: `.github/workflows/curate.yml` runs daily at 14:00 UTC (`cron: '0 14 * * *'`) and on manual dispatch, on `ubuntu-latest` with the preinstalled `pwsh`, with `permissions: contents: write` so it can commit. It never commits an invalid database: everything is validated through `ci/Common.psm1` before writing, and failed KBs are skipped and retried on the next run. `.github/workflows/publish.yml` mirrors `docs/features.json` to the public repo (see step 2).
 
 ## Curation loop (maintainer, local)
 

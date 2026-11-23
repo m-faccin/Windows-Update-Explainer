@@ -5,7 +5,7 @@ param(
 )
 
 $AppVersion = "1.1.0"
-$FeatureDbUrl = ""
+$FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
 
