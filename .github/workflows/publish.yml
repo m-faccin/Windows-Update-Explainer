@@ -1,0 +1,43 @@
+name: Publish feature database
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - db/features.json
+      - docs/features.json
+      - app/features.json
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Push features.json to the public mirror repo
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_PAT }}
+          MIRROR_REPO: ${{ vars.MIRROR_REPO || 'm-faccin/WIndows-Update-Explainer_DB' }}
+        run: |
+          set -e
+          if [ -z "$GH_TOKEN" ]; then
+            echo "MIRROR_PAT secret is not set; skipping publish."
+            echo "Add it under Settings > Secrets and variables > Actions (fine-grained PAT, Contents: read/write on the mirror repo only)."
+            exit 0
+          fi
+          sha=$(gh api "repos/$MIRROR_REPO/contents/features.json" --jq .sha 2>/dev/null || true)
+          content=$(base64 -w0 docs/features.json)
+          if [ -n "$sha" ]; then
+            gh api -X PUT "repos/$MIRROR_REPO/contents/features.json" -f message="chore: sync features.json from main" -f content="$content" -f sha="$sha" > /dev/null
+          else
+            gh api -X PUT "repos/$MIRROR_REPO/contents/features.json" -f message="chore: sync features.json from main" -f content="$content" > /dev/null
+          fi
+          echo "Published docs/features.json to $MIRROR_REPO@main"
+          echo "Public URL: https://raw.githubusercontent.com/$MIRROR_REPO/main/features.json"
