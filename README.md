@@ -131,3 +131,11 @@ The seed database covers the real October 2026 stable-channel releases: Windows 
 - Features in gradual rollout are flagged "may not be visible on your device yet".
 - If `meta.latestAppVersion` in the DB is newer than the app's `$AppVersion`, the report shows a "new version available" card with `downloadUrl` and `changelog`.
 - `Update-Explainer.ps1` and `ci/Curate-Features.ps1` are PowerShell **5.1** compatible; `ci/CI-Curate.ps1` runs on pwsh 7.
+
+## Roadmap / to-do
+
+- [ ] **LLM curation inputs (deferred on purpose)**: add secret `LLM_API_KEY` plus variables `LLM_BASE_URL` / `LLM_MODEL` (Settings > Secrets and variables > Actions) so the daily 14:00 UTC curator can run. Until then that run fails fast with "LLM_API_KEY is not set" and commits nothing - harmless. The key is only used inside GitHub Actions, never on end-user PCs.
+- [ ] **Freshness stamp**: add `meta.updatedAt` to the DB, stamped by both curators (`Curate-Features.ps1`, `CI-Curate.ps1`) before every commit; the report header then shows "feature DB updated ...".
+- [ ] **Background DB refresh**: render `report.html` first from the bundled/cached DB, then fetch `$FeatureDbUrl` afterwards in a `Start-Job` (8 s timeout, atomic rename of `features.remote.json`, re-render only if the DB changed). Report generation stays fully offline.
+- [ ] **Scheduled task on end-user PCs (optional)**: on first run, register a daily scheduled task that runs the script with `-Quiet` (guarded by a flag in `state.json` so it registers once).
+- [x] Public mirror distribution of `features.json` (done: public repo `WIndows-Update-Explainer_DB` + `.github/workflows/publish.yml`; default `$FeatureDbUrl` points at its raw URL).
