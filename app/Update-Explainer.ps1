@@ -277,6 +277,16 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
     } else {
         [void]$sb.AppendLine(('<p>Feature database: refreshed copy (' + $DbSource + ')</p>'))
     }
+    if ($Db -and $Db.PSObject.Properties["meta"] -and $Db.meta) {
+        $updatedAt = [string](Get-CardProperty $Db.meta "updatedAt")
+        if ($updatedAt -ne "") {
+            $updatedDisplay = $updatedAt
+            if ($updatedAt -match '^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z$') {
+                $updatedDisplay = $Matches[1] + " " + $Matches[2] + " UTC"
+            }
+            [void]$sb.AppendLine(('<p>Feature DB last updated: ' + (Esc $updatedDisplay) + '</p>'))
+        }
+    }
     [void]$sb.AppendLine('<p>This report was generated entirely on this PC. No data was sent anywhere and no AI service was used.</p>')
     [void]$sb.AppendLine('</header>')
 

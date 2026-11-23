@@ -82,7 +82,7 @@ The CI path (`ci/CI-Curate.ps1`) automates exactly the same steps server-side an
 
 ```json
 {
-  "meta": { "latestAppVersion": "1.1.0", "downloadUrl": "", "changelog": "" },
+  "meta": { "latestAppVersion": "1.1.0", "downloadUrl": "", "changelog": "", "updatedAt": "2026-11-23T14:00:00Z" },
   "versions": {
     "26H2": { "name": "Windows 11 26H2", "notes": "...", "cards": [ "<card>" ] }
   },
@@ -110,6 +110,7 @@ Known issue: `{ "title": "...", "detail": "...", "status": "open|mitigated|resol
 
 Rules enforced by `ci/Common.psm1` (`Test-Database`, `Test-Card`):
 
+- `meta.updatedAt` is a required ISO-8601 UTC stamp (`yyyy-MM-ddTHH:mm:ssZ`). Both curators (`ci/Curate-Features.ps1`, `ci/CI-Curate.ps1`) re-stamp it via `Set-FreshnessStamp` on every database write, so every commit carries a fresh stamp. The report header shows it as "Feature DB last updated".
 - All curated text is **pure ASCII** (sanitizers map em/en dash to `-`, smart quotes to `'`/`"`, ellipsis to `...`).
 - `msSettingsUri` must be `null` or match `^ms-settings:[a-z0-9\-]+$`.
 - Card ids are unique across the whole database; summaries are at most 550 bytes (UTF-8).

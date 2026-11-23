@@ -2,6 +2,7 @@ $script:MaxDbBytes = 256000
 $script:MaxSummaryBytes = 550
 $script:MsSettingsRegex = '^ms-settings:[a-z0-9\-]+$'
 $script:CardIdRegex = '^[a-z0-9\-]+$'
+$script:UpdatedAtRegex = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
 $script:CardTextFields = @("id", "title", "summary", "category", "msSettingsUri", "sourceUrl")
 $script:KnownIssueTextFields = @("title", "detail", "status", "sourceUrl")
 
@@ -91,6 +92,21 @@ function ConvertTo-AsciiUpdate {
         if ($p -and $null -ne $p.Value) { $Update.$field = ConvertTo-Ascii -Text $p.Value }
     }
     return $Update
+}
+
+function Get-FreshnessStampUtc {
+    return ("{0:yyyy-MM-dd}T{0:HH:mm:ss}Z" -f (Get-Date).ToUniversalTime())
+}
+
+function Set-FreshnessStamp {
+    param([Parameter(Mandatory = $true)][object]$Db)
+    if ($null -eq $Db) { throw "Cannot stamp a null database" }
+    $metaProp = $Db.PSObject.Properties["meta"]
+    if (-not $metaProp -or -not $metaProp.Value) {
+        $Db | Add-Member -MemberType NoteProperty -Name "meta" -Value ([pscustomobject]@{}) -Force
+    }
+    $Db.meta.updatedAt = Get-FreshnessStampUtc
+    return $Db.meta.updatedAt
 }
 
 function Test-Card {
@@ -195,6 +211,14 @@ function Test-DatabaseObject {
     foreach ($m in @("latestAppVersion", "downloadUrl", "changelog")) {
         if (-not $Db.meta.PSObject.Properties[$m]) { throw ("meta is missing '" + $m + "'") }
     }
+    $uaProp = $Db.meta.PSObject.Properties["updatedAt"]
+    if (-not $uaProp -or $null -eq $uaProp.Value -or ([string]$uaProp.Value).Trim() -eq "") {
+        throw "meta is missing 'updatedAt' (required ISO-8601 UTC stamp, e.g. 2026-11-23T14:00:00Z)"
+    }
+    $ua = [string]$uaProp.Value
+    if ($ua -notmatch $script:UpdatedAtRegex) {
+        throw ("meta.updatedAt '" + $ua + "' must match " + $script:UpdatedAtRegex + " (yyyy-MM-ddTHH:mm:ssZ, UTC)")
+    }
     $versionsProp = $Db.PSObject.Properties["versions"]
     if (-not $versionsProp -or -not $versionsProp.Value) { throw "Database is missing 'versions'" }
     $updatesProp = $Db.PSObject.Properties["updates"]
@@ -272,6 +296,8 @@ Export-ModuleMember -Function @(
     "ConvertTo-Ascii",
     "ConvertTo-AsciiCard",
     "ConvertTo-AsciiUpdate",
+    "Get-FreshnessStampUtc",
+    "Set-FreshnessStamp",
     "Test-Card",
     "Test-Database"
 )
