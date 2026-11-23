@@ -211,6 +211,8 @@ function Invoke-Merge {
             }
         }
     }
+    $stamp = Set-FreshnessStamp -Db $db
+    Write-Host ("Freshness stamp: meta.updatedAt = " + $stamp)
     Test-Database -InputObject $db | Out-Null
     $json = $db | ConvertTo-Json -Depth 16
     Set-Content -Path $DbPath -Value $json -Encoding UTF8
