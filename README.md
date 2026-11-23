@@ -1,6 +1,6 @@
 # Windows Update Explainer
 
-A zero-install tool for **Windows 11 stable channel only** (no Insider builds, no Windows 10) that detects the updates installed on a PC and generates a self-contained `report.html` explaining what each KB actually changed, in plain language, with one-click `ms-settings:` deep links to the right Settings pages.
+A zero-install tool for **Windows 11 stable channel only** (no Insider builds, no Windows 10) that detects the updates installed on a PC and generates a self-contained `report.html` explaining what each KB actually changed, in plain language, with one-click `ms-settings:` deep links to the right Settings pages. It ships as a **single self-contained EXE** (layout + bundled database embedded; PowerShell, preinstalled on Windows, is the only runtime). At every logon it silently checks whether a newer feature database is published, downloads it if so, and opens the report **only for updates you have not acknowledged yet** - skipped updates are all shown on one page, grouped by month (e.g. *October 2026: KB5127648, KB5127936 NEW*). Acknowledgment is **passive by default (the page marks itself as read after 10 seconds)** or active (an "I've read this" button), and the mode can be changed at any time.
 
 End users configure **nothing**: no API keys, no config files, no accounts. The report-generation path **never calls any API, network, or AI service** — it works fully offline out of the box using the bundled feature database (`app/features.json`). The only optional network action is a silent, best-effort refresh of the feature database from a URL you control, with an automatic silent fallback to the bundled copy on any failure.
 
@@ -11,27 +11,37 @@ A serverless curation pipeline (GitHub Actions, daily) keeps the feature databas
 | Path | Purpose |
 |---|---|
 | `app/Update-Explainer.ps1` | The end-user app (PowerShell 5.1 compatible). Generates `report.html`. |
+| `app/Update-Explainer.bat` / `app/Update-Explainer.vbs` | Launchers for the folder distribution (visible / silent `-Boot`). |
 | `app/features.json` | Bundled copy of the feature DB (offline fallback, shipped with the app). |
 | `db/features.json` | Canonical feature database. |
 | `docs/features.json` | Identical copy; published to the public mirror repo by `.github/workflows/publish.yml` and fetched by the app via `$FeatureDbUrl`. |
+| `packaging/Build-Exe.ps1` | Maintainer-side build: embeds `app/features.json` into the script and compiles the single-file `Windows-Update-Explainer.exe` via PS2EXE. |
 | `ci/Common.psm1` | Single source of truth for all validation gates (ASCII sanitizing, card schema, ms-settings URI regex, unique ids, 250 KB ceiling). |
 | `ci/Curate-Features.ps1` | Local curation pipeline for the maintainer: SCAN / MERGE / VALIDATE. |
 | `ci/CI-Curate.ps1` | Server-side curator (pwsh 7) used by GitHub Actions: RSS discovery + LLM summarization + validation + commit. |
+| `ci/Test-App.ps1` | App test suite (pwsh 7): syntax, DB validation, rendering, XSS/URI hardening, ack payloads, config. |
 | `.github/workflows/curate.yml` | Daily 14:00 UTC schedule + manual dispatch; `contents: write`. |
+| `.github/workflows/test.yml` | Runs `ci/Test-App.ps1` on pushes/PRs that touch the app, DB or CI. |
 
 ## Usage for end users
 
-1. Download the whole `app/` folder (or the whole repository) to the Windows 11 PC, e.g. `C:\Tools\Windows-Update-Explainer\app\`.
-2. Right-click `Update-Explainer.ps1` and choose **Run with PowerShell** (or run `powershell -ExecutionPolicy Bypass -File .\Update-Explainer.ps1` from a console).
-3. The script detects your Windows version/build and installed KBs, writes `report.html` next to itself, and opens it in your browser.
+**Single-file EXE (recommended):** build it on any Windows machine with `packaging\Build-Exe.ps1` (needs the PS2EXE module once: run with `-InstallPS2EXE`), then copy `dist\Windows-Update-Explainer.exe` to the target PC. The EXE contains the whole layout and the bundled feature DB; the only runtime requirement is PowerShell, which is preinstalled on Windows. Run it once — it registers a logon task and the `wue-ack://` handler automatically (or force it any time with `-RegisterStartup`).
+
+**Folder distribution:** download the whole `app/` folder to the Windows 11 PC, e.g. `C:\Tools\Windows-Update-Explainer\app\`, then run `Update-Explainer.bat` (visible) or right-click `Update-Explainer.ps1` > **Run with PowerShell**. The first run registers the logon task (silent `-Boot` run) and the ack protocol.
+
+The app detects your Windows version/build and installed KBs, writes `report.html`, and opens it in your browser **when there are updates you have not acknowledged yet**. If the app folder is not writable (e.g. under `Program Files`), outputs go to `%LOCALAPPDATA%\Windows-Update-Explainer\`.
 
 CLI flags:
 
-- `-Force` — regenerate the report even if nothing changed since the last run.
+- `-Force` — regenerate the report even if everything is already acknowledged.
 - `-Quiet` — no popups and no browser auto-open; log only (`explainer.log`).
-- `-RefreshDb` — re-download the feature DB even if a cached copy exists (only when `$FeatureDbUrl` is set).
+- `-RefreshDb` — re-download the feature DB even if the cached copy is current (only when `$FeatureDbUrl` is set).
+- `-Boot` — startup mode used by the logon task: silent on errors, opens the report only when unacknowledged updates exist.
+- `-RegisterStartup` — (re)register the logon task and the `wue-ack://` protocol handler now.
+- `-AckMode auto|manual` / `-AckSeconds 3-3600` — change the acknowledgment behavior (see below) and exit.
+- `-Ack <payload>` — internal handler for the `wue-ack://` links in the report page; not meant to be typed by hand.
 
-Files created next to the script: `report.html`, `explainer.log` (timestamped, append), `state.json` (last-run snapshot used for "new since last run"), and `features.remote.json` (cached remote DB, only if `$FeatureDbUrl` is set).
+Files created in the work folder: `report.html`, `explainer.log` (timestamped, capped at 512 KB), `state.json` (acknowledged KBs, per-KB show counts, DB stamp — pruned to installed KBs on every run), `config.json` (ack mode), and `features.remote.json` (cached remote DB, only if `$FeatureDbUrl` is set).
 
 The report always works offline. If the optional DB refresh fails (offline, URL down, timeout of 8 s), the app silently falls back to the bundled `app/features.json` and says so in the report header. Any hard failure is written to `explainer.log` **and** shown in a visible error popup (unless `-Quiet`).
 
@@ -44,6 +54,33 @@ $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/WIndows-Update-Expla
 ```
 
 That single variable near the top of `app/Update-Explainer.ps1` is the only place to change. Set it to `""` for a fully offline, zero-network experience, or to your own host (e.g. `https://updates.faccin.me/features.json`) if you self-host `docs/features.json`. The fetch has an 8-second timeout and silently falls back to the bundled `app/features.json` on any failure, so the report always works offline.
+
+## Startup behavior and acknowledging updates
+
+On first run the app registers (per user, no admin rights needed) a logon scheduled task (`Windows Update Explainer`, runs with `-Boot`, hidden) and a `wue-ack://` URL protocol handler under `HKCU\Software\Classes`. At every logon the app then:
+
+1. Sends a cheap `HEAD` request to `$FeatureDbUrl` and compares the `ETag`/`Last-Modified` stamp with the one stored in `state.json`. Only if it changed does it download the new DB (8 s timeout, atomic replace of `features.remote.json`); otherwise it uses the cached copy. Offline or URL down → silent fallback to the bundled/embedded DB. The report header shows which source was used and the DB's `meta.updatedAt`.
+2. Compares the installed KBs with `state.json.acknowledgedKbs`. The report is generated and opened **only if there are unacknowledged updates** (or on first run / `-Force`) — an already-acknowledged page is never shown again at startup. The report header states whether the PC is up to date with the latest update known to the DB ("Latest known update: KB…, build …").
+3. Installed updates are listed on the single page **grouped by month** (newest first, from each update's `date`, falling back to the install date), with a table of contents, KB chips and a `NEW` badge on unacknowledged ones — e.g. *October 2026 (2 updates): KB5127648, KB5127936 NEW*, *September 2026 …*.
+
+### Ack modes (user-configurable, default: passive after 10 s)
+
+The report page has a bottom bar with an **"I've read this - mark as read"** button (active acknowledgment) and, by default, an **automatic acknowledgment after 10 seconds** while the page stays open (passive). Either one fires a `wue-ack://ack/<reportId>?kbs=…` link that the registered handler turns into `state.json.acknowledgedKbs`, so the page is never shown again for those KBs. Closing the page before the timer/button means *not* acknowledged — it will be shown again at the next startup. As a safety net, an update shown 3 times without an explicit ack is auto-acknowledged (logged).
+
+The mode is stored in `config.json` (`{ "ackMode": "auto", "ackSeconds": 10 }`) and can be changed at any point, three ways:
+
+- from the report page itself: the bar contains a *Future reports: automatic/manual after N s* selector, saved via `wue-ack://config?mode=…&secs=…`;
+- from the CLI: `Update-Explainer.exe -AckMode manual` or `-AckSeconds 30`;
+- by editing `config.json` directly (invalid values fall back to the defaults).
+
+`auto` = mark as read automatically after `ackSeconds`; `manual` = only the button. Ack and config payloads are strictly validated (`wue-ack://ack/<12-hex>?kbs=KB…` / `wue-ack://config?mode=auto|manual&secs=3-3600`), so a hostile page cannot forge them beyond acknowledging KB ids. To keep the local footprint small for future DB updates, `state.json` is pruned to currently installed KBs on every run (ack list capped at 200) and `explainer.log` is capped at 512 KB.
+
+## Security and accessibility of the report
+
+The report is a single self-contained HTML file that never loads remote resources and works offline:
+
+- **OWASP:** every database string is HTML-encoded before rendering; links are allowlisted to `https://` and `ms-settings:` only (`javascript:`/`data:` are dropped); a strict CSP meta tag (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`) permits only the one static inline ack script and inline styles; external links carry `rel="noopener noreferrer"`; the remote DB is treated as untrusted input (schema-checked on download, escaped on render); the DB download is timeout-bounded and written atomically; the `wue-ack://` handler writes only validated KB ids into local state.
+- **WCAG 2.1 AA:** `lang="en"`, one `h1` and a logical heading order (h2 section → h3 month → h4 KB → h5 card), semantic landmarks (`header`/`main`/`nav`/`section` with `aria-labelledby`/`footer`), a skip-to-content link, keyboard-focusable links/buttons with `:focus-visible` outlines, visible text on all badges (never color-only), contrast-checked colors (>= 4.5:1), `aria-live` status for the ack bar, and `prefers-reduced-motion` support.
 
 ## GitHub setup (maintainer)
 
@@ -131,12 +168,16 @@ The seed database covers the real October 2026 stable-channel releases: Windows 
 - Uncurated KBs get an auto-generated local stub card linking to the Microsoft KB page, a WinCentral search, and `ms-settings:windowsupdate`.
 - Features in gradual rollout are flagged "may not be visible on your device yet".
 - If `meta.latestAppVersion` in the DB is newer than the app's `$AppVersion`, the report shows a "new version available" card with `downloadUrl` and `changelog`.
+- The report is opened at startup only for updates not yet acknowledged; acknowledgment (passive timer or button) is recorded locally in `state.json` and never re-shown.
 - `Update-Explainer.ps1` and `ci/Curate-Features.ps1` are PowerShell **5.1** compatible; `ci/CI-Curate.ps1` runs on pwsh 7.
 
 ## Roadmap / to-do
 
 - [ ] **LLM curation inputs (deferred on purpose)**: add secret `LLM_API_KEY` plus variables `LLM_BASE_URL` / `LLM_MODEL` (Settings > Secrets and variables > Actions) so the daily 14:00 UTC curator can run. Until then that run fails fast with "LLM_API_KEY is not set" and commits nothing - harmless. The key is only used inside GitHub Actions, never on end-user PCs.
 - [ ] **Freshness stamp**: add `meta.updatedAt` to the DB, stamped by both curators (`Curate-Features.ps1`, `CI-Curate.ps1`) before every commit; the report header then shows "feature DB updated ...".
-- [ ] **Background DB refresh**: render `report.html` first from the bundled/cached DB, then fetch `$FeatureDbUrl` afterwards in a `Start-Job` (8 s timeout, atomic rename of `features.remote.json`, re-render only if the DB changed). Report generation stays fully offline.
-- [ ] **Scheduled task on end-user PCs (optional)**: on first run, register a daily scheduled task that runs the script with `-Quiet` (guarded by a flag in `state.json` so it registers once).
+- [x] **Background DB refresh at startup**: on every logon run the app `HEAD`s `$FeatureDbUrl`, compares the ETag/Last-Modified stamp stored in `state.json`, and downloads the DB only when it changed (8 s timeout, atomic rename of `features.remote.json`, silent fallback to bundled/embedded). Report generation stays fully offline.
+- [x] **Scheduled task on end-user PCs**: first run registers a hidden logon task (`-Boot`) plus the `wue-ack://` ack protocol handler under HKCU (guarded by `state.json.startupTaskRegistered`); `-RegisterStartup` forces re-registration.
+- [x] **Acknowledgment flow**: the report is shown only for unacknowledged updates; the page marks itself read passively after `ackSeconds` (default 10) or actively via the button, persistently via `wue-ack://`; mode changeable any time (`-AckMode`/`-AckSeconds`, `config.json`, or the in-page selector). State is pruned to installed KBs each run and the log is capped at 512 KB.
+- [x] **Single-file EXE packaging**: `packaging/Build-Exe.ps1` embeds `app/features.json` as base64 into the script and compiles `Windows-Update-Explainer.exe` with PS2EXE; folder distribution keeps `app/Update-Explainer.bat`/`.vbs` launchers.
+- [x] **Updates grouped by month** on one page (TOC + KB chips + NEW badges), with a "latest known update" status line.
 - [x] Public mirror distribution of `features.json` (done: public repo `WIndows-Update-Explainer_DB` + `.github/workflows/publish.yml`; default `$FeatureDbUrl` points at its raw URL).

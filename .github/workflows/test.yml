@@ -1,0 +1,35 @@
+name: Test app
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - app/**
+      - ci/Test-App.ps1
+      - ci/Common.psm1
+      - db/features.json
+      - docs/features.json
+      - .github/workflows/test.yml
+  pull_request:
+    paths:
+      - app/**
+      - ci/Test-App.ps1
+      - ci/Common.psm1
+      - db/features.json
+      - docs/features.json
+      - .github/workflows/test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Run app tests (pwsh 7 is preinstalled on ubuntu-latest)
+        run: pwsh -NoProfile -File ./ci/Test-App.ps1

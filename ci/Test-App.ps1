@@ -1,0 +1,246 @@
+#Requires -Version 7.0
+param()
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$AppPath = Join-Path $RepoRoot "app/Update-Explainer.ps1"
+$failures = @()
+
+function Assert {
+    param([bool]$Condition, [string]$Name)
+    if ($Condition) {
+        Write-Host ("PASS  " + $Name)
+    } else {
+        Write-Host ("FAIL  " + $Name)
+        $script:failures += $Name
+    }
+}
+
+Write-Host "== 1. Syntax check of app/Update-Explainer.ps1 =="
+$tokens = $null
+$errors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($AppPath, [ref]$tokens, [ref]$errors)
+Assert ($errors.Count -eq 0) ("no parse errors" + $(if ($errors.Count -gt 0) { " (got: " + (($errors | ForEach-Object { $_.Message }) -join "; ") + ")" } else { "" }))
+
+$src = Get-Content -Raw -Path $AppPath
+$srcNoStrings = (($src -split "`n") | ForEach-Object { ($_ -replace "'[^']*'", "''") -replace '"[^"]*"', '""' }) -join "`n"
+Assert ($srcNoStrings -notmatch '\?\?') "no PS7-only null-coalescing operator (??) outside string literals"
+Assert ($srcNoStrings -notmatch '\?\.') "no PS7-only null-conditional operator (?.) outside string literals"
+
+Write-Host "== 2. Feature DB copies validate (ci/Common.psm1) =="
+Import-Module (Join-Path $RepoRoot "ci/Common.psm1") -Force
+foreach ($p in @("db/features.json", "docs/features.json", "app/features.json")) {
+    $full = Join-Path $RepoRoot $p
+    $ok = $true
+    try { Test-Database -Path $full | Out-Null } catch { $ok = $false; Write-Host ("  error in " + $p + ": " + $_.Exception.Message) }
+    Assert $ok ("Test-Database passes for " + $p)
+}
+$dbCopies = @("db/features.json", "docs/features.json", "app/features.json") | ForEach-Object { Get-Content -Raw (Join-Path $RepoRoot $_) }
+Assert (($dbCopies[0] -eq $dbCopies[1]) -and ($dbCopies[1] -eq $dbCopies[2])) "db/docs/app features.json copies are identical"
+
+Write-Host "== 3. Load app functions (everything before the main try block) =="
+$lines = Get-Content -Path $AppPath
+$lastTry = -1
+for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^try\s*\{') { $lastTry = $i } }
+if ($lastTry -lt 1) { throw "main try block not found in app script" }
+$prefix = ($lines[0..($lastTry - 1)] -join "`n")
+$sb = [scriptblock]::Create($prefix)
+. $sb
+
+$TestDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wue-test-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $TestDir | Out-Null
+$FeatureDbUrl = ""
+$LogPath = Join-Path $TestDir "explainer.log"
+$StatePath = Join-Path $TestDir "state.json"
+$ConfigPath = Join-Path $TestDir "config.json"
+$RemoteDbCachePath = Join-Path $TestDir "features.remote.json"
+$ReportPath = Join-Path $TestDir "report.html"
+$BundledDbPath = Join-Path $RepoRoot "app/features.json"
+
+Write-Host "== 4. Unit checks =="
+Assert (Test-SafeUri -Uri "https://support.microsoft.com/help/KB5127648") "Test-SafeUri allows https"
+Assert (Test-SafeUri -Uri "ms-settings:windowsupdate") "Test-SafeUri allows ms-settings"
+Assert (-not (Test-SafeUri -Uri "javascript:alert(1)")) "Test-SafeUri blocks javascript:"
+Assert (-not (Test-SafeUri -Uri "data:text/html,<script>")) "Test-SafeUri blocks data:"
+Assert (-not (Test-SafeUri -Uri "http://example.com")) "Test-SafeUri blocks plain http"
+Assert (-not (Test-SafeUri -Uri "ms-settings:bad uri")) "Test-SafeUri blocks ms-settings with space"
+Assert (-not (Test-SafeUri -Uri "")) "Test-SafeUri blocks empty"
+Assert (-not (Test-SafeUri -Uri $null)) "Test-SafeUri blocks null"
+
+Assert ((ConvertTo-MonthLabel -Key "2026-10") -eq "October 2026") "ConvertTo-MonthLabel 2026-10"
+Assert ((ConvertTo-MonthLabel -Key "2026-08") -eq "August 2026") "ConvertTo-MonthLabel 2026-08"
+Assert ((ConvertTo-MonthLabel -Key "unknown") -eq "Unknown date") "ConvertTo-MonthLabel unknown"
+
+$db = Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json
+
+$l26300 = Get-LatestDbUpdate -Db $db -MajorBuild "26300"
+Assert ($l26300 -and $l26300.Kb -eq "KB5127936" -and $l26300.Ubr -eq 9818 -and $l26300.Build -eq "26300.9818") "Get-LatestDbUpdate 26H2 -> KB5127936 26300.9818"
+$l26100 = Get-LatestDbUpdate -Db $db -MajorBuild "26100"
+Assert ($l26100 -and $l26100.Kb -eq "KB5127648" -and $l26100.Build -eq "26100.9711") "Get-LatestDbUpdate 24H2 -> KB5127648 26100.9711"
+Assert ($null -eq (Get-LatestDbUpdate -Db $db -MajorBuild "")) "Get-LatestDbUpdate empty build -> null"
+
+$kbList = @(
+    [pscustomobject]@{ Id = "KB5127936"; InstalledOn = "2026-10-28" }
+    [pscustomobject]@{ Id = "KB5127648"; InstalledOn = "2026-10-13" }
+    [pscustomobject]@{ Id = "KB5129195"; InstalledOn = "2026-09-22" }
+    [pscustomobject]@{ Id = "KB5124012"; InstalledOn = "2026-09-08" }
+    [pscustomobject]@{ Id = "KB9999999"; InstalledOn = "2026-08-12" }
+)
+$groups = Get-KbGroups -KbList $kbList -Db $db
+Assert ($groups.Count -eq 3) "Get-KbGroups makes 3 month groups"
+Assert ($groups[0].Key -eq "2026-10" -and $groups[1].Key -eq "2026-09" -and $groups[2].Key -eq "2026-08") "Get-KbGroups sorts newest month first"
+Assert ($groups[0].Label -eq "October 2026") "group label October 2026"
+Assert ($groups[0].Kbs.Count -eq 2 -and $groups[0].Kbs[0].Id -eq "KB5127936") "October group has 2 KBs, highest KB first"
+
+Write-Host "== 5. DB source selection (offline + embedded) =="
+$r1 = Get-FeatureDb -CachedStamp ""
+Assert ($r1.Source -eq "bundled" -and $r1.Db.updates.PSObject.Properties["KB5127648"]) "Get-FeatureDb falls back to bundled file"
+$savedBundled = $BundledDbPath
+$BundledDbPath = Join-Path $TestDir "missing.json"
+$EmbeddedDbBase64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Content -Raw -Path $savedBundled)))
+$r2 = Get-FeatureDb -CachedStamp ""
+Assert ($r2.Source -eq "embedded" -and $r2.Db.updates.PSObject.Properties["KB5127936"]) "Get-FeatureDb uses embedded base64 DB when no file"
+$BundledDbPath = $savedBundled
+$EmbeddedDbBase64 = ""
+
+Write-Host "== 6. Render report (mock PC, real DB, skipped months) =="
+$osInfo = [pscustomobject]@{ DisplayVersion = "26H2"; Build = "26300"; UBR = 9818; FullBuild = "26300.9818"; Edition = "Professional"; IsWindows11 = $true; IsInsider = $false }
+$pendingIds = @("KB5127936", "KB5124012")
+$html = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null
+Set-Content -Path (Join-Path $TestDir "report.html") -Value $html -Encoding UTF8
+
+Assert ($html -match '<html lang="en">') "html lang attribute"
+Assert ($html -match 'http-equiv="Content-Security-Policy"') "CSP meta tag present"
+Assert ($html -match "script-src 'unsafe-inline'") "CSP allows only inline script"
+Assert ($html -match '<main id="main">') "main landmark"
+Assert ($html -match 'class="skip" href="#main"') "skip link"
+Assert ($html -match 'aria-labelledby="installed-h"') "section aria-labelledby"
+Assert ($html -match 'prefers-reduced-motion') "reduced-motion media query"
+Assert ($html -match ':focus-visible') "focus-visible styles"
+Assert ($html -match 'rel="noopener noreferrer"') "noopener noreferrer on external links"
+
+$iOct = $html.IndexOf("October 2026"); $iSep = $html.IndexOf("September 2026"); $iAug = $html.IndexOf("August 2026")
+Assert ($iOct -ge 0 -and $iSep -gt $iOct -and $iAug -gt $iSep) "month groups rendered newest first (Oct > Sep > Aug)"
+Assert ($html -match 'id="group-2026-10"') "group anchor id group-2026-10"
+Assert ($html -match 'href="#group-2026-10"') "TOC links to group-2026-10"
+Assert ($html -match 'id="kb-KB5127936"') "KB article anchor id kb-KB5127936"
+Assert ($html -match 'href="#kb-KB5127936"') "chip links to kb-KB5127936"
+$newCount = ([regex]::Matches($html, '<span class="newbadge">NEW</span>')).Count
+Assert ($newCount -eq 4) ("each of the 2 pending KBs has a NEW badge in its chip and in its article header (got " + $newCount + ")")
+Assert ($html -match 'Latest known update: KB5127936') "latest known update line"
+Assert ($html -match 'Feature DB last updated: 2026-11-23 19:30:55 UTC') "updatedAt normalized from DateTime to ISO display"
+Assert ($html -match 'up to date with the latest known update') "PC reported up to date (UBR 9818 >= 9818)"
+Assert ($html -match 'First run on this PC') "first-run notice"
+
+$html2 = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127648") })
+Assert ($html2 -match 'Waiting for your review:</strong> KB5127936, KB5124012') "pending-review notice lists KBs"
+
+Write-Host "== 6b. Acknowledgment UI in the report (default: passive auto after 10 s) =="
+Assert ($html -match 'id="ackbar"') "ack bar present when pending updates exist"
+Assert ($html -match 'wue-ack://ack/[a-f0-9]{12}\?kbs=KB5127936,KB5124012') "ack URL embeds report id + pending KBs"
+Assert ($html -match 'id="ackbtn"') "active 'I've read this' button present"
+Assert ($html -match "var mode = 'auto';") "default mode is auto (passive)"
+Assert ($html -match 'var secs0 = 10;') "passive timer defaults to 10 seconds"
+Assert ($html -match 'automatically after 10 seconds') "banner explains the passive 10 s rule"
+Assert ($html -match 'aria-live="polite"') "ack status is aria-live"
+Assert ($html -match 'id="cfgmode"') "in-page mode selector present (changeable at any point)"
+Assert ($html -match "wue-ack://config\?mode=") "in-page control persists mode via wue-ack://config"
+$htmlNoPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @() -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127936") })
+Assert ($htmlNoPending -notmatch 'id="ackbar"') "no ack bar when nothing pending"
+Assert ($htmlNoPending -notmatch '<script>') "no script at all when nothing pending"
+$htmlEvilPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB5127936", 'KB1";alert(1);//') -Db $db -DbSource "remote" -State $null
+Assert ($htmlEvilPending -notmatch 'alert\(1\);//') "non-KB pending ids are filtered out of the ack URL"
+
+Write-Host "== 6c. Manual (active) ack mode =="
+$htmlManual = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "manual" -AckSeconds 10
+Assert ($htmlManual -match "var mode = 'manual';") "manual mode baked into page"
+Assert ($htmlManual -match 'Click the button when you have read') "manual banner asks for the click"
+Assert ($htmlManual -match "if \(mode === 'auto'\) \{") "countdown is guarded by the mode check"
+Assert ($htmlManual -notmatch 'automatically after [0-9]+ seconds') "manual banner promises no auto-ack"
+Assert ($htmlManual -match 'id="ackbtn"') "button still present in manual mode"
+$htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 30
+Assert ($htmlSecs -match 'var secs0 = 30;') "custom seconds baked into page"
+Assert ($htmlSecs -match 'automatically after 30 seconds') "banner shows custom seconds"
+
+Write-Host "== 6d. Ack/config payload parsing, config file, state pruning =="
+$a1 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127936,KB5124012'
+Assert ($a1.Ok -and $a1.ReportId -eq "0123456789ab" -and $a1.Kbs.Count -eq 2 -and $a1.Kbs[0] -eq "KB5127936") "valid ack payload parsed"
+$a2 = ConvertFrom-AckPayload -Payload 'javascript://x'
+Assert (-not $a2.Ok) "non wue-ack scheme rejected"
+$a3 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB1,<script>'
+Assert (-not $a3.Ok) "kbs with markup rejected"
+$a4 = ConvertFrom-AckPayload -Payload ('wue-ack://ack/0123456789ab?kbs=' + (1..51 | ForEach-Object { "KB$_" }) -join ",")
+Assert (-not $a4.Ok) "more than 50 KBs rejected"
+$c1 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual&secs=30'
+Assert ($c1.Ok -and $c1.Mode -eq "manual" -and $c1.Seconds -eq 30) "valid config payload (mode+secs)"
+$c2 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual'
+Assert ($c2.Ok -and $c2.Mode -eq "manual" -and $c2.Seconds -eq -1) "config payload with mode only"
+$c3 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=5'
+Assert ($c3.Ok -and $c3.Mode -eq "" -and $c3.Seconds -eq 5) "config payload with secs only"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=9999').Ok) "secs above 3600 rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=evil').Ok) "invalid mode rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?x=1').Ok) "unknown parameter rejected"
+$cfgDefault = Read-Config
+Assert ($cfgDefault.ackMode -eq "auto" -and $cfgDefault.ackSeconds -eq 10) "Read-Config defaults to auto/10 when no file"
+Write-Config -Config ([pscustomobject]@{ ackMode = "manual"; ackSeconds = 45 })
+$cfgRead = Read-Config
+Assert ($cfgRead.ackMode -eq "manual" -and $cfgRead.ackSeconds -eq 45) "Write-Config/Read-Config roundtrip"
+Set-Content -Path $ConfigPath -Value "not json{" -Encoding UTF8
+$cfgBad = Read-Config
+Assert ($cfgBad.ackMode -eq "auto" -and $cfgBad.ackSeconds -eq 10) "corrupt config falls back to defaults"
+Remove-Item -Path $ConfigPath -Force
+Set-Content -Path $ConfigPath -Value '{"ackMode":"weird","ackSeconds":99999}' -Encoding UTF8
+$cfgInvalid = Read-Config
+Assert ($cfgInvalid.ackMode -eq "auto" -and $cfgInvalid.ackSeconds -eq 10) "out-of-range config values fall back to defaults"
+Remove-Item -Path $ConfigPath -Force
+$rid1 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
+$rid2 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
+Assert ($rid1 -match '^[a-f0-9]{12}$' -and $rid1 -eq $rid2) "New-ReportId is 12 hex chars and deterministic"
+$pruned = Get-PrunedStateFields -Acknowledged @("KB1", "KB2", "KB3") -PendingShows @{ KB1 = 1; KB9 = 2 } -InstalledIds @("KB1", "KB2")
+Assert ($pruned.AcknowledgedKbs.Count -eq 2 -and $pruned.AcknowledgedKbs -contains "KB1" -and $pruned.AcknowledgedKbs -notcontains "KB3") "pruning drops KBs no longer installed"
+Assert ($pruned.PendingShows.Count -eq 1 -and $pruned.PendingShows["KB1"] -eq 1) "pruning drops show counts for uninstalled KBs"
+$shows = Get-PendingShows -State ([pscustomobject]@{ pendingShows = ([pscustomobject]@{ KB1 = 2 }) })
+Assert ($shows.Count -eq 1 -and $shows["KB1"] -eq 2) "Get-PendingShows reads state.pendingShows"
+Assert ($src -match '\[string\]\$AckMode = ""') "CLI exposes -AckMode"
+Assert ($src -match '\[int\]\$AckSeconds = 0') "CLI exposes -AckSeconds"
+
+Write-Host "== 7. Hostile DB content is escaped / URIs allowlisted =="
+$evil = Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json
+$evil.updates | Add-Member -MemberType NoteProperty -Name "KB9999999" -Value ([pscustomobject]@{
+    build = "26300.9999"
+    date = "2026-08"
+    cards = @([pscustomobject]@{
+        id = "evil-card"
+        title = '<script>alert(1)</script>'
+        summary = '"><img src=x onerror=alert(1)>'
+        category = "misc"
+        msSettingsUri = "javascript:alert(1)"
+        sourceUrl = "javascript:alert(2)"
+        gradualRollout = $false
+    })
+    knownIssues = @([pscustomobject]@{
+        title = "<b>bold</b>"
+        detail = "d"
+        status = "open"
+        sourceUrl = "javascript:alert(3)"
+    })
+}) -Force
+$htmlEvil = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB9999999") -Db $evil -DbSource "remote" -State $null
+Assert ($htmlEvil -match [regex]::Escape('&lt;script&gt;alert(1)&lt;/script&gt;')) "card title HTML-escaped"
+Assert ($htmlEvil -notmatch '<img src=x') "summary cannot inject tags"
+Assert ($htmlEvil -notmatch 'href="javascript:') "no javascript: hrefs rendered"
+Assert ($htmlEvil -notmatch 'msSettingsUri') "evil msSettingsUri dropped"
+Assert ($htmlEvil -match [regex]::Escape('&lt;b&gt;bold&lt;/b&gt;')) "known-issue title escaped"
+
+Write-Host "== 8. Embedded-DB marker present for Build-Exe.ps1 =="
+Assert ($src -match [regex]::Escape('$EmbeddedDbBase64 = ""')) "embedded DB marker line exists for packaging"
+
+Write-Host ""
+if ($failures.Count -gt 0) {
+    Write-Host ("FAILED: " + $failures.Count + " check(s)") -ForegroundColor Red
+    $failures | ForEach-Object { Write-Host (" - " + $_) }
+    Remove-Item -Path $TestDir -Recurse -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+Write-Host "All checks passed. Sample report: $TestDir/report.html"
+exit 0
