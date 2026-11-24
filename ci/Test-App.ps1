@@ -27,8 +27,20 @@ $srcNoStrings = (($src -split "`n") | ForEach-Object { ($_ -replace "'[^']*'", "
 Assert ($srcNoStrings -notmatch '\?\?') "no PS7-only null-coalescing operator (??) outside string literals"
 Assert ($srcNoStrings -notmatch '\?\.') "no PS7-only null-conditional operator (?.) outside string literals"
 
+Write-Host "== 1b. Curation pipeline scripts parse (ci/) =="
+foreach ($ci in @("ci/CI-Curate.ps1", "ci/Curate-Features.ps1", "ci/Common.psm1")) {
+    $ciPath = Join-Path $RepoRoot $ci
+    $ciTokens = $null
+    $ciErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($ciPath, [ref]$ciTokens, [ref]$ciErrors)
+    Assert ($ciErrors.Count -eq 0) ($ci + " has no parse errors" + $(if ($ciErrors.Count -gt 0) { " (got: " + (($ciErrors | ForEach-Object { $_.Message }) -join "; ") + ")" } else { "" }))
+}
+
 Write-Host "== 2. Feature DB copies validate (ci/Common.psm1) =="
 Import-Module (Join-Path $RepoRoot "ci/Common.psm1") -Force
+foreach ($fn in @("ConvertTo-Ascii", "ConvertTo-AsciiCard", "ConvertTo-AsciiUpdate", "Set-FreshnessStamp", "Test-Card", "Test-Database")) {
+    Assert ($null -ne (Get-Command $fn -ErrorAction SilentlyContinue)) ("Common.psm1 exports " + $fn + " (required by the curators)")
+}
 foreach ($p in @("db/features.json", "docs/features.json", "app/features.json")) {
     $full = Join-Path $RepoRoot $p
     $ok = $true
