@@ -342,8 +342,10 @@ Assert ((Get-WorkDir -PreferredDir "" -FallbackDir "") -ne "") "with no usable c
 $LegacyDir = Join-Path $TestDir ("legacy-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $LegacyDir | Out-Null
 Set-Content -Path (Join-Path $LegacyDir "state.json") -Value '{"acknowledgedKbs":["KB9"]}' -Encoding UTF8
-$movedLegacy = @(Move-LegacyWorkFiles -OldDir $LegacyDir -NewDir $NewDir)
-Assert ($movedLegacy -contains "state.json" -and (Test-Path (Join-Path $NewDir "state.json"))) "files left next to an older EXE are migrated into the work folder on the first run"
+$MigDir = Join-Path $TestDir ("mig-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $MigDir | Out-Null
+$movedLegacy = @(Move-LegacyWorkFiles -OldDir $LegacyDir -NewDir $MigDir)
+Assert ($movedLegacy -contains "state.json" -and (Test-Path (Join-Path $MigDir "state.json"))) "files left next to an older EXE are migrated into the work folder on the first run"
 Assert (-not (Test-Path (Join-Path $LegacyDir "state.json"))) "the legacy copy is removed after migration"
 $CleanDir = Join-Path $TestDir ("clean-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $CleanDir | Out-Null
