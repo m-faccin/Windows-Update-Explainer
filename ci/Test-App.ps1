@@ -175,6 +175,11 @@ Assert ($htmlManual -match 'Click the button when you have read') "manual banner
 Assert ($htmlManual -match 'Closing the page before that leaves') "manual banner explains close behavior"
 Assert ($htmlManual -notmatch 'marks itself as read automatically') "manual banner promises no auto-ack"
 Assert ($htmlManual -match "if \(mode === 'auto'\) \{") "countdown is guarded by the mode check"
+Assert ($html -match "Marked as read - thank you.") "page confirms the ack visibly"
+Assert ($html -match "bar.className = bar.className \+ ' acked';") "ack bar switches to a visible confirmed state (green)"
+Assert ($html -match '#ackbar\.acked \{ background: #1a7f37; \}') "confirmed-state styling present"
+Assert ($src -notmatch 'Write-Host') "no Write-Host anywhere: PS2EXE -noConsole turns them into modal popups"
+Assert ($src -match 'function Show-InfoPopup') "single first-run install confirmation popup exists"
 Assert ($htmlManual -match 'id="ackbtn"') "button still present in manual mode"
 Assert ($htmlManual.Contains("script-src 'sha256-")) "manual report also pins the script hash"
 $htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 45 -ReportId "0123456789ab"
@@ -261,16 +266,22 @@ Assert (-not (Test-RemoteDb -RawJson $bigJson -Candidate ($bigJson | ConvertFrom
 $nonAscii = '{"meta":{"updatedAt":"2026-01-02T03:04:05Z"},"updates":{"KB1":{"build":"caf' + [char]0xE9 + '","cards":[],"knownIssues":[],"date":"2026-01"}}}'
 Assert (-not (Test-RemoteDb -RawJson $nonAscii -Candidate ($nonAscii | ConvertFrom-Json))) "non-ASCII remote DB rejected"
 
-Write-Host "== 6f. Ack report-id binding (rejects payloads not issued by this PC's current report) =="
+Write-Host "== 6f. Ack report-id binding (accepts the last few reports issued on this PC) =="
 if ($PSVersionTable.Platform -eq "Win32NT") {
     Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
     $rcGood = Invoke-Ack -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648'
-    Assert ($rcGood -eq 0) "ack accepted when the report id matches state.lastReportId"
+    Assert ($rcGood -eq 0) "ack accepted when the report id matches state.lastReportId (legacy single-id state)"
     $rcBad = Invoke-Ack -Payload 'wue-ack://ack/ffffffffffff?kbs=KB5127648'
     Assert ($rcBad -eq 1) "ack with a foreign report id is rejected"
+    Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false -RecentReportIds @("aaaabbbbcccc", "0123456789ab")
+    $rcRecent = Invoke-Ack -Payload 'wue-ack://ack/aaaabbbbcccc?kbs=KB5127648'
+    Assert ($rcRecent -eq 0) "ack accepted for any of the recently issued report ids (concurrent/double launch)"
+    $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648'
+    Assert ($rcOld -eq 1) "ack with a report id outside the recent list is rejected"
     Assert (-not (Test-Path ($StatePath + ".tmp"))) "atomic state write leaves no temp file behind"
     $stateAfter = Get-Content -Raw -Path $StatePath -Encoding UTF8 | ConvertFrom-Json
     Assert ($stateAfter.lastReportId -eq "0123456789ab") "state keeps the report id after a bound ack"
+    Assert (@($stateAfter.recentReportIds).Count -eq 2) "state keeps the recent report id list"
 } else {
     Write-Host "SKIP  report-id binding test needs Windows APIs (covered by the windows-latest test job)"
 }
