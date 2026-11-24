@@ -1,6 +1,6 @@
 # Windows Update Explainer
 
-A zero-install tool for **Windows 11 stable channel only** (no Insider builds, no Windows 10) that detects the updates installed on a PC and generates a self-contained `report.html` explaining what each KB actually changed, in plain language, with one-click `ms-settings:` deep links to the right Settings pages. It ships as a **single self-contained EXE** (layout + bundled database embedded; PowerShell, preinstalled on Windows, is the only runtime). At every logon it silently checks whether a newer feature database is published, downloads it if so, and opens the report **only for updates you have not acknowledged yet** - skipped updates are all shown on one page, grouped by month (e.g. *October 2026: KB5127648, KB5127936 NEW*). Acknowledgment is **passive by default (the page marks itself as read after 10 seconds)** or active (an "I've read this" button), and the mode can be changed at any time.
+A zero-install tool for **Windows 11 stable channel only** (no Insider builds, no Windows 10) that detects the updates installed on a PC and generates a self-contained `report.html` explaining what each KB actually changed, in plain language, with one-click `ms-settings:` deep links to the right Settings pages. It ships as a **single self-contained EXE** (layout + bundled database embedded; PowerShell, preinstalled on Windows, is the only runtime). At every logon it silently checks whether a newer feature database is published, downloads it if so, and opens the report **only for updates you have not acknowledged yet** - skipped updates are all shown on one page, grouped by month (e.g. *October 2026: KB5127648, KB5127936 NEW*). Acknowledgment is **automatic by default: the page marks itself as read 30 seconds after it was opened** (close it earlier and it is shown again next time), or **manual**: the page only ever asks for confirmation before it is closed. The mode can be changed at any time.
 
 End users configure **nothing**: no API keys, no config files, no accounts. The report-generation path **never calls any API, network, or AI service** — it works fully offline out of the box using the bundled feature database (`app/features.json`). The only optional network action is a silent, best-effort refresh of the feature database from a URL you control, with an automatic silent fallback to the bundled copy on any failure.
 
@@ -21,7 +21,7 @@ A serverless curation pipeline (GitHub Actions, daily) keeps the feature databas
 | `ci/CI-Curate.ps1` | Server-side curator (pwsh 7) used by GitHub Actions: RSS discovery + LLM summarization + validation + commit. |
 | `ci/Test-App.ps1` | App test suite (pwsh 7): syntax, DB validation, rendering, XSS/URI hardening, ack payloads, config. |
 | `.github/workflows/curate.yml` | Daily 14:00 UTC schedule + manual dispatch; `contents: write`. |
-| `.github/workflows/test.yml` | Runs `ci/Test-App.ps1` on pushes/PRs that touch the app, DB or CI. |
+| `.github/workflows/test.yml` | Runs `ci/Test-App.ps1` and a Windows PowerShell 5.1 parse gate on pushes/PRs that touch the app, DB or CI. |
 
 ## Usage for end users
 
@@ -40,8 +40,9 @@ CLI flags:
 - `-RegisterStartup` — (re)register the logon task and the `wue-ack://` protocol handler now.
 - `-AckMode auto|manual` / `-AckSeconds 3-3600` — change the acknowledgment behavior (see below) and exit.
 - `-Ack <payload>` — internal handler for the `wue-ack://` links in the report page; not meant to be typed by hand.
+- `-Uninstall` — remove the app's footprint: the logon task, the `wue-ack://` protocol handler and all generated files (`report.html`, `explainer.log`, `state.json`, `config.json`, `features.remote.json`). The app files themselves are left in place; delete the folder to remove the app completely.
 
-Files created in the work folder: `report.html`, `explainer.log` (timestamped, capped at 512 KB), `state.json` (acknowledged KBs, per-KB show counts, DB stamp — pruned to installed KBs on every run), `config.json` (ack mode), and `features.remote.json` (cached remote DB, only if `$FeatureDbUrl` is set).
+Files created in the work folder: `report.html`, `explainer.log` (timestamped, capped at 512 KB), `state.json` (acknowledged KBs, current report id, DB stamp — pruned to installed KBs on every run), `config.json` (ack mode), and `features.remote.json` (cached remote DB, only if `$FeatureDbUrl` is set).
 
 The report always works offline. If the optional DB refresh fails (offline, URL down, timeout of 8 s), the app silently falls back to the bundled `app/features.json` and says so in the report header. Any hard failure is written to `explainer.log` **and** shown in a visible error popup (unless `-Quiet`).
 
@@ -60,12 +61,17 @@ That single variable near the top of `app/Update-Explainer.ps1` is the only plac
 On first run the app registers (per user, no admin rights needed) a logon scheduled task (`Windows Update Explainer`, runs with `-Boot`, hidden) and a `wue-ack://` URL protocol handler under `HKCU\Software\Classes`. At every logon the app then:
 
 1. Sends a cheap `HEAD` request to `$FeatureDbUrl` and compares the `ETag`/`Last-Modified` stamp with the one stored in `state.json`. Only if it changed does it download the new DB (8 s timeout, atomic replace of `features.remote.json`); otherwise it uses the cached copy. Offline or URL down → silent fallback to the bundled/embedded DB. The report header shows which source was used and the DB's `meta.updatedAt`.
-2. Compares the installed KBs with `state.json.acknowledgedKbs`. The report is generated and opened **only if there are unacknowledged updates** (or on first run / `-Force`) — an already-acknowledged page is never shown again at startup. The report header states whether the PC is up to date with the latest update known to the DB ("Latest known update: KB…, build …").
+2. Compares the installed KBs (via `Get-HotFix`, the machine's Win32_QuickFixEngineering list) with `state.json.acknowledgedKbs`. The report is generated and opened **only if there are unacknowledged updates** (or on first run / `-Force`) — an already-acknowledged page is never shown again at startup. The report header states whether the PC is up to date with the latest update known to the DB ("Latest known update: KB…, build …").
 3. Installed updates are listed on the single page **grouped by month** (newest first, from each update's `date`, falling back to the install date), with a table of contents, KB chips and a `NEW` badge on unacknowledged ones — e.g. *October 2026 (2 updates): KB5127648, KB5127936 NEW*, *September 2026 …*.
 
-### Ack modes (user-configurable, default: passive after 10 s)
+### Ack modes (user-configurable, default: automatic after 30 s)
 
-The report page has a bottom bar with an **"I've read this - mark as read"** button (active acknowledgment) and, by default, an **automatic acknowledgment after 10 seconds** while the page stays open (passive). Either one fires a `wue-ack://ack/<reportId>?kbs=…` link that the registered handler turns into `state.json.acknowledgedKbs`, so the page is never shown again for those KBs. Closing the page before the timer/button means *not* acknowledged — it will be shown again at the next startup. As a safety net, an update shown 3 times without an explicit ack is auto-acknowledged (logged).
+The report page has a bottom bar with an **"I've read this - mark as read"** button and a configurable acknowledgment rule:
+
+- **`auto` (default, 30 s):** the page marks itself as read `ackSeconds` after it was opened (the button works too). Closing the page before the timer elapses leaves the update unacknowledged and it will be shown again at the next startup — the amount of time you actually spent on the page is what counts.
+- **`manual`:** nothing is acknowledged on a timer. When you close the page without having clicked the button, the browser asks for confirmation ("Leave site?") so you cannot lose track of what is still pending; choosing to leave means *not* acknowledged and the report returns at the next startup. (Browsers only show this confirmation after you have interacted with the page.)
+
+Either path fires a `wue-ack://ack/<reportId>?kbs=…` link that the registered handler validates and turns into `state.json.acknowledgedKbs`, so the page is never shown again for those KBs.
 
 The mode is stored in `config.json` (`{ "ackMode": "auto", "ackSeconds": 10 }`) and can be changed at any point, three ways:
 
@@ -73,13 +79,13 @@ The mode is stored in `config.json` (`{ "ackMode": "auto", "ackSeconds": 10 }`) 
 - from the CLI: `Update-Explainer.exe -AckMode manual` or `-AckSeconds 30`;
 - by editing `config.json` directly (invalid values fall back to the defaults).
 
-`auto` = mark as read automatically after `ackSeconds`; `manual` = only the button. Ack and config payloads are strictly validated (`wue-ack://ack/<12-hex>?kbs=KB…` / `wue-ack://config?mode=auto|manual&secs=3-3600`), so a hostile page cannot forge them beyond acknowledging KB ids. To keep the local footprint small for future DB updates, `state.json` is pruned to currently installed KBs on every run (ack list capped at 200) and `explainer.log` is capped at 512 KB.
+`auto` = mark as read automatically after `ackSeconds`; `manual` = only the button, with a close-time confirmation. Ack and config payloads are strictly validated (`wue-ack://ack/<12-hex>?kbs=KB…` / `wue-ack://config?mode=auto|manual&secs=3-3600`), and **ack payloads are additionally bound to the report id of the report currently issued for that PC** — a `wue-ack://` link fired from any other web page cannot acknowledge anything, it is written to the log and rejected. (The `config` link intentionally stays unauthenticated: the worst it can do is change your own acknowledgment preference, which is also doable from the CLI.) To keep the local footprint small for future DB updates, `state.json` is pruned to currently installed KBs on every run (ack list capped at 200) and `explainer.log` is capped at 512 KB; `state.json` and `config.json` are always written atomically (temp file + rename), so a boot run and an ack received at the same time cannot corrupt them.
 
 ## Security and accessibility of the report
 
 The report is a single self-contained HTML file that never loads remote resources and works offline:
 
-- **OWASP:** every database string is HTML-encoded before rendering; links are allowlisted to `https://` and `ms-settings:` only (`javascript:`/`data:` are dropped); a strict CSP meta tag (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`) permits only the one static inline ack script and inline styles; external links carry `rel="noopener noreferrer"`; the remote DB is treated as untrusted input (schema-checked on download, escaped on render); the DB download is timeout-bounded and written atomically; the `wue-ack://` handler writes only validated KB ids into local state.
+- **OWASP:** every database string is HTML-encoded before rendering; links are allowlisted to `https://` and `ms-settings:` only (`javascript:`/`data:` are dropped); a strict CSP meta tag (`default-src 'none'; script-src 'sha256-…'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`) pins the **exact hash of the single static ack script** — no arbitrary inline script can run even if an escaping bug were ever introduced (page values reach the script via `data-*` attributes, generated styles stay inline-only); external links carry `rel="noopener noreferrer"`; the remote DB is treated as untrusted input (size-capped at 300 KB, ASCII-checked, meta/KB-key schema-checked on download, escaped on render, max 2 HTTP redirects, 8 s timeout); the DB cache is written atomically; the `wue-ack://` handler writes only validated KB ids into local state and only when the payload's report id matches the current report; log writes strip control characters so log lines cannot be forged. Removal is first-class: `-Uninstall` deletes the task, the protocol handler and every generated file. One privacy note: the report itself loads nothing remote, but the *stub card* shown for uncurated KBs includes outbound links (Microsoft's KB page, a WinCentral search) — clicking those sends the KB id to that site.
 - **WCAG 2.1 AA:** `lang="en"`, one `h1` and a logical heading order (h2 section → h3 month → h4 KB → h5 card), semantic landmarks (`header`/`main`/`nav`/`section` with `aria-labelledby`/`footer`), a skip-to-content link, keyboard-focusable links/buttons with `:focus-visible` outlines, visible text on all badges (never color-only), contrast-checked colors (>= 4.5:1), `aria-live` status for the ack bar, and `prefers-reduced-motion` support.
 
 ## GitHub setup (maintainer)
@@ -169,7 +175,7 @@ The seed database covers the real October 2026 stable-channel releases: Windows 
 - Uncurated KBs get an auto-generated local stub card linking to the Microsoft KB page, a WinCentral search, and `ms-settings:windowsupdate`.
 - Features in gradual rollout are flagged "may not be visible on your device yet".
 - If `meta.latestAppVersion` in the DB is newer than the app's `$AppVersion`, the report shows a "new version available" card with `downloadUrl` (set by `release.yml` to the stable `releases/latest/download/Windows-Update-Explainer.exe` URL) and `changelog` — that card is the updater: users download the newer EXE and replace the old one; the logon task keeps pointing at whatever is installed.
-- The report is opened at startup only for updates not yet acknowledged; acknowledgment (passive timer or button) is recorded locally in `state.json` and never re-shown.
+- The report is opened at startup only for updates not yet acknowledged; acknowledgment (automatic timer or button) is recorded locally in `state.json` and never re-shown.
 - `Update-Explainer.ps1` and `ci/Curate-Features.ps1` are PowerShell **5.1** compatible; `ci/CI-Curate.ps1` runs on pwsh 7.
 
 ## Roadmap / to-do
@@ -178,7 +184,7 @@ The seed database covers the real October 2026 stable-channel releases: Windows 
 - [ ] **Freshness stamp**: add `meta.updatedAt` to the DB, stamped by both curators (`Curate-Features.ps1`, `CI-Curate.ps1`) before every commit; the report header then shows "feature DB updated ...".
 - [x] **Background DB refresh at startup**: on every logon run the app `HEAD`s `$FeatureDbUrl`, compares the ETag/Last-Modified stamp stored in `state.json`, and downloads the DB only when it changed (8 s timeout, atomic rename of `features.remote.json`, silent fallback to bundled/embedded). Report generation stays fully offline.
 - [x] **Scheduled task on end-user PCs**: first run registers a hidden logon task (`-Boot`) plus the `wue-ack://` ack protocol handler under HKCU (guarded by `state.json.startupTaskRegistered`); `-RegisterStartup` forces re-registration.
-- [x] **Acknowledgment flow**: the report is shown only for unacknowledged updates; the page marks itself read passively after `ackSeconds` (default 10) or actively via the button, persistently via `wue-ack://`; mode changeable any time (`-AckMode`/`-AckSeconds`, `config.json`, or the in-page selector). State is pruned to installed KBs each run and the log is capped at 512 KB.
+- [x] **Acknowledgment flow**: the report is shown only for unacknowledged updates; `auto` mode marks it read `ackSeconds` (default 30) after the page was opened, `manual` mode asks for confirmation on close (`beforeunload`); acks are bound to the current report id's payload, persist via `wue-ack://`; mode changeable any time (`-AckMode`/`-AckSeconds`, `config.json`, or the in-page selector). State is pruned to installed KBs each run and the log is capped at 512 KB.
 - [x] **Single-file EXE packaging**: `packaging/Build-Exe.ps1` embeds `app/features.json` as base64 into the script and compiles `Windows-Update-Explainer.exe` with PS2EXE; folder distribution keeps `app/Update-Explainer.bat`/`.vbs` launchers.
 - [x] **Updates grouped by month** on one page (TOC + KB chips + NEW badges), with a "latest known update" status line.
 - [x] Public mirror distribution of `features.json` (done: public repo `Windows-Update-Explainer_DB` + `.github/workflows/publish.yml`; default `$FeatureDbUrl` points at its raw URL).

@@ -6,10 +6,11 @@ param(
     [switch]$RegisterStartup,
     [string]$Ack = "",
     [string]$AckMode = "",
-    [int]$AckSeconds = 0
+    [int]$AckSeconds = 0,
+    [switch]$Uninstall
 )
 
-$AppVersion = "2.0.0"
+$AppVersion = "2.1.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
@@ -21,9 +22,17 @@ $MonthNames = @("", "January", "February", "March", "April", "May", "June", "Jul
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
-    $line = "{0} [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $Message
+    $clean = ($Message -replace "[\x00-\x1f\x7f]", " ")
+    $line = "{0} [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $clean
     try { Add-Content -Path $LogPath -Value $line -Encoding UTF8 } catch { }
     Write-Host $line
+}
+
+function Write-FileAtomic {
+    param([string]$Path, [string]$Value)
+    $tmp = $Path + ".tmp"
+    Set-Content -Path $tmp -Value $Value -Encoding UTF8
+    Move-Item -Path $tmp -Destination $Path -Force
 }
 
 function Show-ErrorPopup {
@@ -76,7 +85,7 @@ function Get-HeaderValue {
 function Get-RemoteDbStamp {
     param([string]$Url)
     try {
-        $resp = Invoke-WebRequest -Uri $Url -Method Head -TimeoutSec $DbRefreshTimeoutSec -UseBasicParsing -ErrorAction Stop
+        $resp = Invoke-WebRequest -Uri $Url -Method Head -TimeoutSec $DbRefreshTimeoutSec -MaximumRedirection 2 -UseBasicParsing -ErrorAction Stop
         $etag = Get-HeaderValue -Headers $resp.Headers -Name "ETag"
         if ($etag -ne "") { return ("E:" + $etag) }
         $lm = Get-HeaderValue -Headers $resp.Headers -Name "Last-Modified"
@@ -171,48 +180,27 @@ function Read-State {
 }
 
 function Write-State {
-    param($OsInfo, $AcknowledgedKbs, $PendingShows, [string]$RemoteDbStamp, [string]$LastReportId, [bool]$StartupRegistered)
+    param($OsInfo, $AcknowledgedKbs, [string]$RemoteDbStamp, [string]$LastReportId, [bool]$StartupRegistered)
     $newState = [pscustomobject]@{
         lastRun = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
         displayVersion = $OsInfo.DisplayVersion
         fullBuild = $OsInfo.FullBuild
         acknowledgedKbs = @($AcknowledgedKbs)
-        pendingShows = $PendingShows
         remoteDbStamp = $RemoteDbStamp
         lastReportId = $LastReportId
         startupTaskRegistered = $StartupRegistered
     }
-    Set-Content -Path $StatePath -Value ($newState | ConvertTo-Json -Depth 8) -Encoding UTF8
-}
-
-function Get-PendingShows {
-    param($State)
-    $h = @{}
-    if ($State) {
-        $p = Get-CardProperty $State "pendingShows"
-        if ($p) {
-            foreach ($prop in $p.PSObject.Properties) {
-                $v = 0
-                try { $v = [int]$prop.Value } catch { $v = 0 }
-                $h[$prop.Name] = $v
-            }
-        }
-    }
-    return $h
+    Write-FileAtomic -Path $StatePath -Value ($newState | ConvertTo-Json -Depth 8)
 }
 
 function Get-PrunedStateFields {
-    param($Acknowledged, $PendingShows, $InstalledIds, [int]$MaxAck = 200)
+    param($Acknowledged, $InstalledIds, [int]$MaxAck = 200)
     $ack = @()
     foreach ($kb in @($Acknowledged)) {
         if ($InstalledIds -contains $kb -and $ack -notcontains $kb) { $ack += $kb }
     }
     if ($ack.Count -gt $MaxAck) { $ack = @($ack | Select-Object -Last $MaxAck) }
-    $shows = @{}
-    foreach ($k in @($PendingShows.Keys)) {
-        if ($InstalledIds -contains $k) { $shows[$k] = $PendingShows[$k] }
-    }
-    return [pscustomobject]@{ AcknowledgedKbs = @($ack); PendingShows = $shows }
+    return [pscustomobject]@{ AcknowledgedKbs = @($ack) }
 }
 
 function ConvertFrom-AckPayload {
@@ -261,7 +249,7 @@ function Limit-LogSize {
 }
 
 function Read-Config {
-    $cfg = [pscustomobject]@{ ackMode = "auto"; ackSeconds = 10 }
+    $cfg = [pscustomobject]@{ ackMode = "auto"; ackSeconds = 30 }
     if (Test-Path $ConfigPath) {
         try {
             $raw = Get-Content -Raw -Path $ConfigPath -Encoding UTF8 | ConvertFrom-Json
@@ -282,7 +270,7 @@ function Read-Config {
 
 function Write-Config {
     param($Config)
-    Set-Content -Path $ConfigPath -Value ($Config | ConvertTo-Json -Depth 4) -Encoding UTF8
+    Write-FileAtomic -Path $ConfigPath -Value ($Config | ConvertTo-Json -Depth 4)
 }
 
 function ConvertFrom-ConfigPayload {
@@ -316,6 +304,27 @@ function ConvertFrom-ConfigPayload {
     return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs }
 }
 
+function Test-RemoteDb {
+    param([string]$RawJson, $Candidate, [int]$MaxBytes = 300000)
+    if ([string]::IsNullOrWhiteSpace($RawJson)) { return $false }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($RawJson) -gt $MaxBytes) { return $false }
+    foreach ($ch in $RawJson.ToCharArray()) {
+        if ([int]$ch -gt 127) { return $false }
+    }
+    if (-not ($Candidate -and $Candidate.PSObject.Properties["meta"] -and $Candidate.meta -and $Candidate.PSObject.Properties["updates"] -and $Candidate.updates)) { return $false }
+    $uaProp = Get-CardProperty $Candidate.meta "updatedAt"
+    if ($uaProp -is [datetime]) {
+        $ua = $uaProp.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    } else {
+        $ua = [string]$uaProp
+    }
+    if ($ua -ne "" -and $ua -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { return $false }
+    foreach ($u in $Candidate.updates.PSObject.Properties) {
+        if ($u.Name -notmatch '^KB\d+$') { return $false }
+    }
+    return $true
+}
+
 function Get-FeatureDb {
     param([string]$CachedStamp)
     $db = $null
@@ -329,9 +338,9 @@ function Get-FeatureDb {
         if ($wantDownload) {
             try {
                 Write-Log -Message ("Downloading feature DB from " + $FeatureDbUrl + " (timeout " + $DbRefreshTimeoutSec + "s)")
-                $raw = Invoke-WebRequest -Uri $FeatureDbUrl -TimeoutSec $DbRefreshTimeoutSec -UseBasicParsing -ErrorAction Stop
+                $raw = Invoke-WebRequest -Uri $FeatureDbUrl -TimeoutSec $DbRefreshTimeoutSec -MaximumRedirection 2 -UseBasicParsing -ErrorAction Stop
                 $candidate = $raw.Content | ConvertFrom-Json -ErrorAction Stop
-                if ($candidate -and $candidate.PSObject.Properties["meta"] -and $candidate.meta -and $candidate.PSObject.Properties["updates"] -and $candidate.updates) {
+                if (Test-RemoteDb -RawJson ([string]$raw.Content) -Candidate $candidate) {
                     $tmp = $RemoteDbCachePath + ".tmp"
                     Set-Content -Path $tmp -Value $raw.Content -Encoding UTF8
                     Move-Item -Path $tmp -Destination $RemoteDbCachePath -Force
@@ -339,7 +348,7 @@ function Get-FeatureDb {
                     $source = "remote"
                     Write-Log -Message "Remote feature DB downloaded and cached"
                 } else {
-                    Write-Log -Message "Remote DB missing meta/updates; keeping existing copy" -Level "WARN"
+                    Write-Log -Message "Remote DB failed validation (size, ASCII, meta stamp or KB keys); keeping existing copy" -Level "WARN"
                 }
             } catch {
                 Write-Log -Message ("DB refresh failed (" + $_.Exception.Message + "); falling back to cached/bundled copy") -Level "WARN"
@@ -560,22 +569,89 @@ function Render-KbHtml {
     [void]$Sb.AppendLine('</article>')
 }
 
+$AckScript = @'
+(function () {
+  'use strict';
+  var bar = document.getElementById('ackbar');
+  if (!bar) { return; }
+  var url = bar.getAttribute('data-ack-url');
+  var mode = bar.getAttribute('data-mode') === 'manual' ? 'manual' : 'auto';
+  var secs0 = parseInt(bar.getAttribute('data-secs'), 10);
+  if (isNaN(secs0) || secs0 < 3 || secs0 > 3600) { secs0 = 30; }
+  var txt = document.getElementById('acktext');
+  var btn = document.getElementById('ackbtn');
+  var st = document.getElementById('ackstatus');
+  var sel = document.getElementById('cfgmode');
+  var num = document.getElementById('cfgsecs');
+  var done = false;
+  var warnOnClose = (mode === 'manual');
+  function ack() {
+    if (done) { return; }
+    done = true;
+    warnOnClose = false;
+    st.textContent = 'Marked as read. You can close this page.';
+    if (txt) { txt.textContent = 'This report has been marked as read.'; }
+    if (btn) { btn.removeAttribute('href'); }
+    try { window.location.href = url; } catch (e) {}
+  }
+  if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack(); }); }
+  function saveCfg() {
+    var u = 'wue-ack://config?mode=' + sel.value + '&secs=' + num.value;
+    st.textContent = 'Saved: future reports will use "' + sel.value + '" mode' + (sel.value === 'auto' ? ' (' + num.value + ' s)' : '') + '.';
+    try { window.location.href = u; } catch (e) {}
+  }
+  if (sel) { sel.addEventListener('change', saveCfg); }
+  if (num) { num.addEventListener('change', saveCfg); }
+  window.addEventListener('beforeunload', function (ev) {
+    if (!warnOnClose) { return; }
+    ev.preventDefault();
+    ev.returnValue = '';
+    return '';
+  });
+  if (mode === 'auto') {
+    var secs = secs0;
+    var t = setInterval(function () {
+      secs = secs - 1;
+      if (secs <= 0) { clearInterval(t); ack(); return; }
+      if (secs <= 10 || secs % 15 === 0) {
+        if (txt) { txt.textContent = 'Marked as read automatically in ' + secs + 's, or click the button.'; }
+      }
+      if (secs === 3) { st.textContent = 'Marking this report as read in 3 seconds. Use the button to do it now, or close the page to keep it pending.'; }
+    }, 1000);
+  }
+})();
+'@
+
+function Get-InlineScriptHash {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($AckScript))
+        return [System.Convert]::ToBase64String($bytes)
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function New-ReportHtml {
-    param($OsInfo, $KbList, $PendingKbIds, $Db, [string]$DbSource, $State, [string]$AckMode = "auto", [int]$AckSeconds = 10)
+    param($OsInfo, $KbList, $PendingKbIds, $Db, [string]$DbSource, $State, [string]$AckMode = "auto", [int]$AckSeconds = 30, [string]$ReportId)
     $ackModeSafe = "auto"
     if ($AckMode -eq "manual") { $ackModeSafe = "manual" }
-    $ackSecsSafe = 10
+    $ackSecsSafe = 30
     try {
         $n = [int]$AckSeconds
         if ($n -ge 3 -and $n -le 3600) { $ackSecsSafe = $n }
     } catch { }
+    $scriptCsp = "script-src 'none'"
+    if (@($PendingKbIds | Where-Object { $_ -match '^KB\d+$' }).Count -gt 0) {
+        $scriptCsp = "script-src 'sha256-" + (Get-InlineScriptHash) + "'"
+    }
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('<!DOCTYPE html>')
     [void]$sb.AppendLine('<html lang="en">')
     [void]$sb.AppendLine('<head>')
     [void]$sb.AppendLine('<meta charset="utf-8">')
     [void]$sb.AppendLine('<meta name="viewport" content="width=device-width, initial-scale=1">')
-    [void]$sb.AppendLine('<meta http-equiv="Content-Security-Policy" content="default-src ''none''; script-src ''unsafe-inline''; style-src ''unsafe-inline''; img-src ''self'' data:; base-uri ''none''; form-action ''none''">')
+    [void]$sb.AppendLine(('<meta http-equiv="Content-Security-Policy" content="default-src ''none''; ' + $scriptCsp + '; style-src ''unsafe-inline''; base-uri ''none''; form-action ''none''">'))
     [void]$sb.AppendLine('<title>Windows Update Explainer report</title>')
     [void]$sb.AppendLine(@'
 <style>
@@ -703,9 +779,9 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
     if ($null -eq $State) {
         [void]$sb.AppendLine('<div class="notice">First run on this PC: all recent updates are listed below, grouped by month.</div>')
     } elseif ($PendingKbIds.Count -gt 0) {
-        $modeNote = "via the button at the bottom"
-        if ($ackModeSafe -eq "auto") { $modeNote = "automatically after " + $ackSecsSafe + " seconds or via the button at the bottom" }
-        [void]$sb.AppendLine(('<div class="notice"><strong>Waiting for your review:</strong> ' + (Esc ($PendingKbIds -join ", "))) + ' - grouped by month below. This page is marked as read ' + $modeNote + '.</div>')
+        $modeNote = "Mark it as read with the button at the bottom; closing this page before that leaves it waiting for review."
+        if ($ackModeSafe -eq "auto") { $modeNote = "It is marked as read automatically " + $ackSecsSafe + " seconds after the page was opened, or with the button at the bottom. Closing the page earlier leaves it waiting for review." }
+        [void]$sb.AppendLine((('<div class="notice"><strong>Waiting for your review:</strong> ' + (Esc ($PendingKbIds -join ", "))) + ' - grouped by month below. ' + (Esc $modeNote) + '</div>'))
     } else {
         [void]$sb.AppendLine('<div class="notice">No unacknowledged updates. Nothing new to review.</div>')
     }
@@ -801,59 +877,25 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
     [void]$sb.AppendLine('</section>')
 
     $safePending = @($PendingKbIds | Where-Object { $_ -match '^KB\d+$' })
-    if ($safePending.Count -gt 0) {
-        $reportId = New-ReportId -Input (($safePending -join ",") + "|" + $OsInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+    if ($safePending.Count -gt 0 -and $ReportId -ne "") {
         $ackKbs = (@($safePending | Select-Object -First $MaxKbsInReport)) -join ","
-        $ackUrl = "wue-ack://ack/" + $reportId + "?kbs=" + $ackKbs
-        $ackText = "Review the updates above. Click the button when you have read this report to mark it as read."
+        $ackUrl = "wue-ack://ack/" + $ReportId + "?kbs=" + $ackKbs
+        $ackText = "Review the updates above. Click the button when you have read this report to mark it as read. Closing the page before that leaves the update waiting for review."
         if ($ackModeSafe -eq "auto") {
-            $ackText = "Review the updates above. This page is marked as read automatically after " + $ackSecsSafe + " seconds, or click the button."
+            $ackText = "Review the updates above. This page marks itself as read automatically after " + $ackSecsSafe + " seconds, or when you click the button. Closing it before " + $ackSecsSafe + " seconds leaves the update waiting for review."
         }
-        [void]$sb.AppendLine('<div id="ackbar" role="region" aria-label="Mark this report as read">')
+        $selAuto = ""
+        $selManual = ""
+        if ($ackModeSafe -eq "manual") { $selManual = " selected" } else { $selAuto = " selected" }
+        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '">'))
         [void]$sb.AppendLine(('<span id="acktext">' + (Esc $ackText) + '</span>'))
         [void]$sb.AppendLine(('<a id="ackbtn" class="btn" href="' + $ackUrl + '">I''ve read this - mark as read</a>'))
         [void]$sb.AppendLine('<span id="ackstatus" aria-live="polite"></span>')
-        [void]$sb.AppendLine(('<span class="cfg">Future reports: <select id="cfgmode" aria-label="Acknowledgment mode for future reports"><option value="auto">automatic</option><option value="manual">manual</option></select> after <input id="cfgsecs" type="number" min="3" max="3600" aria-label="Seconds before automatic acknowledgment" value="' + $ackSecsSafe + '"> s</span>'))
+        [void]$sb.AppendLine(('<span class="cfg">Future reports: <select id="cfgmode" aria-label="Acknowledgment mode for future reports"><option value="auto"' + $selAuto + '>automatic</option><option value="manual"' + $selManual + '>manual</option></select> after <input id="cfgsecs" type="number" min="3" max="3600" aria-label="Seconds before automatic acknowledgment" value="' + $ackSecsSafe + '"> s</span>'))
         [void]$sb.AppendLine('</div>')
-        [void]$sb.AppendLine('<script>')
-        [void]$sb.AppendLine('(function(){')
-        [void]$sb.AppendLine(("  var url = '" + $ackUrl + "';"))
-        [void]$sb.AppendLine(("  var mode = '" + $ackModeSafe + "';"))
-        [void]$sb.AppendLine(("  var secs0 = " + $ackSecsSafe + ";"))
-        [void]$sb.AppendLine('  var secs = secs0, done = false;')
-        [void]$sb.AppendLine("  var txt = document.getElementById('acktext');")
-        [void]$sb.AppendLine("  var btn = document.getElementById('ackbtn');")
-        [void]$sb.AppendLine("  var st = document.getElementById('ackstatus');")
-        [void]$sb.AppendLine("  var sel = document.getElementById('cfgmode');")
-        [void]$sb.AppendLine("  var num = document.getElementById('cfgsecs');")
-        [void]$sb.AppendLine('  sel.value = mode;')
-        [void]$sb.AppendLine('  num.value = secs0;')
-        [void]$sb.AppendLine('  function sendCfg(){')
-        [void]$sb.AppendLine("    var u = 'wue-ack://config?mode=' + sel.value + '&secs=' + num.value;")
-        [void]$sb.AppendLine("    st.textContent = 'Saved: future reports will use this mode.';")
-        [void]$sb.AppendLine('    try { window.location.href = u; } catch (e) {}')
-        [void]$sb.AppendLine('  }')
-        [void]$sb.AppendLine("  sel.addEventListener('change', sendCfg);")
-        [void]$sb.AppendLine("  num.addEventListener('change', sendCfg);")
-        [void]$sb.AppendLine('  function ack(){')
-        [void]$sb.AppendLine('    if (done) { return; }')
-        [void]$sb.AppendLine('    done = true;')
-        [void]$sb.AppendLine("    st.textContent = 'Marked as read. You can close this page.';")
-        [void]$sb.AppendLine("    txt.textContent = 'This report has been marked as read.';")
-        [void]$sb.AppendLine("    btn.removeAttribute('href');")
-        [void]$sb.AppendLine("    try { window.location.href = url; } catch (e) {}")
-        [void]$sb.AppendLine('    setTimeout(function(){ try { window.close(); } catch (e) {} }, 1000);')
-        [void]$sb.AppendLine('  }')
-        [void]$sb.AppendLine("  btn.addEventListener('click', function(ev){ ev.preventDefault(); ack(); });")
-        [void]$sb.AppendLine("  if (mode === 'auto') {")
-        [void]$sb.AppendLine('    var t = setInterval(function(){')
-        [void]$sb.AppendLine('      secs = secs - 1;')
-        [void]$sb.AppendLine('      if (secs <= 0) { clearInterval(t); ack(); return; }')
-        [void]$sb.AppendLine("      txt.textContent = 'Review the updates above. Marked as read automatically in ' + secs + 's, or click the button.';")
-        [void]$sb.AppendLine('    }, 1000);')
-        [void]$sb.AppendLine('  }')
-        [void]$sb.AppendLine('})();')
-        [void]$sb.AppendLine('</script>')
+        [void]$sb.Append('<script>')
+        [void]$sb.Append($AckScript)
+        [void]$sb.Append('</script>')
     }
     [void]$sb.AppendLine('</main>')
 
@@ -900,6 +942,35 @@ function Register-Integration {
     param([string]$TaskName)
     Register-StartupTask -TaskName $TaskName
     Register-AckProtocol
+}
+
+function Invoke-Uninstall {
+    $done = @()
+    try {
+        Unregister-ScheduledTask -TaskName $StartupTaskName -Confirm:$false -ErrorAction Stop
+        $done += ("logon task '" + $StartupTaskName + "'")
+    } catch {
+        Write-Log -Message ("Logon task could not be removed (it may not exist): " + $_.Exception.Message) -Level "WARN"
+    }
+    try {
+        if (Test-Path "HKCU:\Software\Classes\wue-ack") {
+            Remove-Item -Path "HKCU:\Software\Classes\wue-ack" -Recurse -Force -ErrorAction Stop
+            $done += "wue-ack:// protocol handler"
+        }
+    } catch {
+        Write-Log -Message ("Could not remove the wue-ack:// protocol handler: " + $_.Exception.Message) -Level "WARN"
+    }
+    foreach ($f in @($ReportPath, $LogPath, $StatePath, $ConfigPath, $RemoteDbCachePath)) {
+        try {
+            if (Test-Path $f) {
+                Remove-Item -Path $f -Force -ErrorAction Stop
+                $done += [System.IO.Path]::GetFileName($f)
+            }
+        } catch {
+            Write-Log -Message ("Could not delete " + $f + ": " + $_.Exception.Message) -Level "WARN"
+        }
+    }
+    Write-Log -Message ("Uninstalled: " + $(if ($done.Count -gt 0) { $done -join "; " } else { "nothing was registered on this PC" }) + ". Delete the app folder itself to remove the app completely.")
 }
 
 $ScriptPath = $MyInvocation.MyCommand.Path
@@ -955,7 +1026,10 @@ function Invoke-Ack {
         $stamp = [string](Get-CardProperty $stateAck "remoteDbStamp")
         $rid = [string](Get-CardProperty $stateAck "lastReportId")
     }
-    $shows = Get-PendingShows -State $stateAck
+    if ($rid -eq "" -or $rid -ne $ackResult.ReportId) {
+        Write-Log -Message ("Rejected ack payload: report id does not match the report currently shown on this PC") -Level "WARN"
+        return 1
+    }
     $installedIds = @($kbListAck | ForEach-Object { $_.Id })
     $newlyAcked = @()
     foreach ($kb in $ackResult.Kbs) {
@@ -964,15 +1038,19 @@ function Invoke-Ack {
             $newlyAcked += $kb
         }
     }
-    $pruned = Get-PrunedStateFields -Acknowledged $acked -PendingShows $shows -InstalledIds $installedIds
-    Write-State -OsInfo $osInfoAck -AcknowledgedKbs $pruned.AcknowledgedKbs -PendingShows $pruned.PendingShows -RemoteDbStamp $stamp -LastReportId $rid -StartupRegistered $startupReg
+    $pruned = Get-PrunedStateFields -Acknowledged $acked -InstalledIds $installedIds
+    Write-State -OsInfo $osInfoAck -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $stamp -LastReportId $rid -StartupRegistered $startupReg
     Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }))
     return 0
 }
 
 try {
     Limit-LogSize
-    Write-Log -Message ("Windows Update Explainer v" + $AppVersion + " starting (Force=" + $Force + ", Quiet=" + $Quiet + ", RefreshDb=" + $RefreshDb + ", Boot=" + $Boot + ", RegisterStartup=" + $RegisterStartup + ", Ack=" + ($Ack -ne "") + ")")
+    Write-Log -Message ("Windows Update Explainer v" + $AppVersion + " starting (Force=" + $Force + ", Quiet=" + $Quiet + ", RefreshDb=" + $RefreshDb + ", Boot=" + $Boot + ", RegisterStartup=" + $RegisterStartup + ", Uninstall=" + $Uninstall + ", Ack=" + ($Ack -ne "") + ")")
+    if ($Uninstall) {
+        Invoke-Uninstall
+        exit 0
+    }
     if ($Ack -ne "") {
         exit (Invoke-Ack -Payload $Ack)
     }
@@ -992,7 +1070,7 @@ try {
         if ($AckMode -ne "") { $cfg.ackMode = $AckMode }
         if ($AckSeconds -ne 0) { $cfg.ackSeconds = $AckSeconds }
         Write-Config -Config $cfg
-        Write-Log -Message ("Ack configuration saved to " + $ConfigPath + ": ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (default is auto/10)")
+        Write-Log -Message ("Ack configuration saved to " + $ConfigPath + ": ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (default is auto/30)")
         exit 0
     }
     $startupRegistered = $false
@@ -1019,7 +1097,6 @@ try {
             $acknowledged = ConvertTo-SafeArray (Get-CardProperty $state "kbs")
         }
     }
-    $pendingShows = Get-PendingShows -State $state
     $cachedStamp = ""
     if ($state) { $cachedStamp = [string](Get-CardProperty $state "remoteDbStamp") }
     $lastReportId = ""
@@ -1034,24 +1111,13 @@ try {
     Write-Log -Message ("Feature DB loaded from: " + $dbResult.Source)
     $shouldShow = $Force -or ($null -eq $state) -or ($pendingKbIds.Count -gt 0)
     if (-not $shouldShow) {
-        $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -PendingShows $pendingShows -InstalledIds $installedIds
-        Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -PendingShows $pruned.PendingShows -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $lastReportId -StartupRegistered $startupRegistered
+        $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -InstalledIds $installedIds
+        Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $lastReportId -StartupRegistered $startupRegistered
         Write-Log -Message "All installed updates are acknowledged; the report is not shown again (use -Force to rebuild anyway)"
         exit 0
     }
-    foreach ($kb in $pendingKbIds) {
-        $n = 0
-        if ($pendingShows.ContainsKey($kb)) { $n = [int]$pendingShows[$kb] }
-        $n++
-        $pendingShows[$kb] = $n
-        if ($n -ge 3) {
-            $acknowledged += $kb
-            Write-Log -Message ("Auto-acknowledged " + $kb + " after " + $n + " presentations without an explicit ack") -Level "WARN"
-        }
-    }
-    $pendingKbIds = @($pendingKbIds | Where-Object { $acknowledged -notcontains $_ })
     $reportId = New-ReportId -Input (($pendingKbIds -join ",") + "|" + $osInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
-    $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingKbIds -Db $db -DbSource $dbResult.Source -State $state -AckMode $cfg.ackMode -AckSeconds $cfg.ackSeconds
+    $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingKbIds -Db $db -DbSource $dbResult.Source -State $state -AckMode $cfg.ackMode -AckSeconds $cfg.ackSeconds -ReportId $reportId
     Set-Content -Path $ReportPath -Value $reportHtml -Encoding UTF8
     Write-Log -Message ("Report written: " + $ReportPath + " (" + $pendingKbIds.Count + " update(s) waiting for review, report id " + $reportId + ")")
     if (-not $Boot -and -not $startupRegistered) {
@@ -1063,8 +1129,8 @@ try {
             Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
         }
     }
-    $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -PendingShows $pendingShows -InstalledIds $installedIds
-    Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -PendingShows $pruned.PendingShows -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $reportId -StartupRegistered $startupRegistered
+    $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -InstalledIds $installedIds
+    Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $reportId -StartupRegistered $startupRegistered
     if (-not $Quiet) {
         try { Invoke-Item -Path $ReportPath } catch { try { Start-Process -FilePath $ReportPath } catch { Write-Log -Message "Could not open report automatically; open report.html manually" -Level "WARN" } }
     }
