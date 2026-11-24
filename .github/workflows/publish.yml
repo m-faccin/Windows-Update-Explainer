@@ -11,12 +11,13 @@ on:
       - .github/workflows/publish.yml
   workflow_dispatch:
   workflow_run:
-    - workflow: Build and release EXE
-      types: [completed]
-      branches: [main]
-    - workflow: Curate feature database
-      types: [completed]
-      branches: [main]
+    workflows:
+      - Build and release EXE
+      - Curate feature database
+    types:
+      - completed
+    branches:
+      - main
 
 permissions:
   contents: read

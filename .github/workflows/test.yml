@@ -6,19 +6,17 @@ on:
       - main
     paths:
       - app/**
-      - ci/Test-App.ps1
-      - ci/Common.psm1
+      - ci/**
       - db/features.json
       - docs/features.json
-      - .github/workflows/test.yml
+      - .github/workflows/**
   pull_request:
     paths:
       - app/**
-      - ci/Test-App.ps1
-      - ci/Common.psm1
+      - ci/**
       - db/features.json
       - docs/features.json
-      - .github/workflows/test.yml
+      - .github/workflows/**
   workflow_dispatch:
 
 permissions:
@@ -34,23 +32,70 @@ jobs:
       - name: Run app tests (pwsh 7 is preinstalled on ubuntu-latest)
         run: pwsh -NoProfile -File ./ci/Test-App.ps1
 
+      - name: Validate workflow trigger schemas (workflow_run must be a mapping with a workflows list)
+        run: |
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 - <<'PY'
+          import glob, sys, yaml
+          files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
+          if not files:
+              print("FAIL no workflow files found")
+              sys.exit(1)
+          names = {}
+          docs = {}
+          for f in files:
+              docs[f] = yaml.safe_load(open(f))
+              d = docs[f]
+              names[d.get("name") or f] = f
+          ok = True
+          for f, d in docs.items():
+              problems = []
+              on = d.get("on", d.get(True))
+              if not isinstance(on, dict):
+                  problems.append("'on' must be a mapping")
+              else:
+                  wr = on.get("workflow_run")
+                  if wr is not None:
+                      if not isinstance(wr, dict) or not isinstance(wr.get("workflows"), list) or not all(isinstance(w, str) for w in wr["workflows"]):
+                          problems.append("workflow_run must be a mapping with a 'workflows' list of workflow names")
+                      else:
+                          for w in wr["workflows"]:
+                              if w not in names:
+                                  problems.append("workflow_run references unknown workflow '" + w + "'")
+              if not d.get("jobs"):
+                  problems.append("no jobs defined")
+              if problems:
+                  print("FAIL", f, "-", "; ".join(problems))
+                  ok = False
+              else:
+                  print("OK  ", f)
+          sys.exit(0 if ok else 1)
+          PY
+
   test-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (pinned)
 
-      - name: Parse the app under Windows PowerShell 5.1
+      - name: Parse the app and the local curator under Windows PowerShell 5.1
         shell: powershell
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\app\Update-Explainer.ps1", [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Host ("ERROR line {0}: {1}" -f $_.Extent.StartLineNumber, $_.Message) }
-            exit 1
+          $files = @(
+            "$env:GITHUB_WORKSPACE\app\Update-Explainer.ps1",
+            "$env:GITHUB_WORKSPACE\ci\Curate-Features.ps1",
+            "$env:GITHUB_WORKSPACE\ci\Common.psm1"
+          )
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host ("ERROR in $f line {0}: {1}" -f $_.Extent.StartLineNumber, $_.Message) }
+              exit 1
+            }
+            Write-Host "$f parses cleanly under Windows PowerShell 5.1"
           }
-          Write-Host "app/Update-Explainer.ps1 parses cleanly under Windows PowerShell 5.1"
 
       - name: Run app tests (pwsh 7 is preinstalled on windows-latest)
         run: pwsh -NoProfile -File ./ci/Test-App.ps1
