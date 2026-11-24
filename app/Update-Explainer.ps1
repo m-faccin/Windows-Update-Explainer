@@ -10,11 +10,12 @@ param(
     [switch]$Uninstall
 )
 
-$AppVersion = "2.2.0"
+$AppVersion = "2.3.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
 $StartupTaskName = "Windows Update Explainer"
+$InstallRegPath = "HKCU:\Software\Windows-Update-Explainer"
 # __EMBEDDED_DB_MARKER__: packaging/Build-Exe.ps1 replaces the next line with the base64 of app/features.json
 $EmbeddedDbBase64 = ""
 
@@ -1011,6 +1012,185 @@ function Register-Integration {
     Register-AckProtocol
 }
 
+function Test-RegistryProvider {
+    try { [void](Get-Item -Path "HKCU:\Software" -ErrorAction Stop); return $true } catch { return $false }
+}
+
+function Get-InstallRecord {
+    if (-not (Test-RegistryProvider)) { return $null }
+    try {
+        $k = Get-ItemProperty -Path $InstallRegPath -ErrorAction Stop
+        $app = [string]$k.AppPath
+        $wd = [string]$k.WorkDir
+        if ($app -eq "") { return $null }
+        if ($wd -eq "") { $wd = Split-Path -Parent $app }
+        return [pscustomobject]@{ AppPath = $app; WorkDir = $wd }
+    } catch { return $null }
+}
+
+function Write-InstallRecord {
+    param([string]$AppPath, [string]$WorkDir)
+    if (-not (Test-RegistryProvider)) { return }
+    try {
+        New-Item -Path $InstallRegPath -Force | Out-Null
+        Set-ItemProperty -Path $InstallRegPath -Name "AppPath" -Value $AppPath -ErrorAction Stop
+        Set-ItemProperty -Path $InstallRegPath -Name "WorkDir" -Value $WorkDir -ErrorAction Stop
+    } catch {
+        Write-Log -Message ("Could not save the install record: " + $_.Exception.Message) -Level "WARN"
+    }
+}
+
+function Clear-InstallRecord {
+    if (-not (Test-RegistryProvider)) { return }
+    try {
+        if (Test-Path $InstallRegPath) { Remove-Item -Path $InstallRegPath -Recurse -Force -ErrorAction Stop }
+    } catch {
+        Write-Log -Message ("Could not remove the install record: " + $_.Exception.Message) -Level "WARN"
+    }
+}
+
+function Get-RegisteredTaskPath {
+    try {
+        $t = Get-ScheduledTask -TaskName $StartupTaskName -ErrorAction Stop
+        $exe = [string]$t.Actions[0].Execute
+        if ($exe -eq "") { return "" }
+        if ($exe.ToLowerInvariant().EndsWith("powershell.exe")) {
+            $arg = [string]$t.Actions[0].Arguments
+            if ($arg -match '-File\s+"([^"]+)"') { return $Matches[1] }
+            return ""
+        }
+        return $exe
+    } catch { return "" }
+}
+
+function Move-UpgradeHistory {
+    param([string]$OldWorkDir, [string]$NewWorkDir)
+    $moved = @()
+    if ([string]::IsNullOrWhiteSpace($OldWorkDir) -or [string]::IsNullOrWhiteSpace($NewWorkDir)) { return $moved }
+    if ($OldWorkDir.TrimEnd('\') -ieq $NewWorkDir.TrimEnd('\')) { return $moved }
+    foreach ($n in @("state.json", "config.json", "features.remote.json")) {
+        $s = Join-Path $OldWorkDir $n
+        $d = Join-Path $NewWorkDir $n
+        if (Test-Path $s) {
+            try {
+                if (Test-Path $d) {
+                    Remove-Item -Path $s -Force -ErrorAction Stop
+                } else {
+                    Move-Item -Path $s -Destination $d -Force -ErrorAction Stop
+                    $moved += $n
+                }
+            } catch {
+                Write-Log -Message ("Could not migrate " + $n + " from the previous install: " + $_.Exception.Message) -Level "WARN"
+            }
+        }
+    }
+    $oldLog = Join-Path $OldWorkDir "explainer.log"
+    if (Test-Path $oldLog) {
+        try {
+            $oldLines = @(Get-Content -Path $oldLog -ErrorAction Stop | Where-Object { $_ -ne "" })
+            if ($oldLines.Count -gt 0) { Add-Content -Path $LogPath -Value $oldLines -Encoding UTF8 }
+            Remove-Item -Path $oldLog -Force -ErrorAction Stop
+            $moved += "explainer.log"
+        } catch {
+            Write-Log -Message ("Could not merge the previous log: " + $_.Exception.Message) -Level "WARN"
+        }
+    }
+    $oldReport = Join-Path $OldWorkDir "report.html"
+    if (Test-Path $oldReport) {
+        try { Remove-Item -Path $oldReport -Force -ErrorAction Stop } catch { }
+    }
+    if (Test-Path (Join-Path $OldWorkDir ".write-probe")) {
+        try { Remove-Item -Path (Join-Path $OldWorkDir ".write-probe") -Force -ErrorAction Stop } catch { }
+    }
+    return $moved
+}
+
+function Remove-OldAppFile {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return }
+    $dir = Split-Path -Parent $Path
+    $deleted = @()
+    try {
+        Remove-Item -Path $Path -Force -ErrorAction Stop
+        $deleted += [System.IO.Path]::GetFileName($Path)
+    } catch {
+        Write-Log -Message ("Could not remove the previous version file '" + $Path + "' (" + $_.Exception.Message + "); delete it manually") -Level "WARN"
+        return
+    }
+    if ($Path.ToLowerInvariant().EndsWith(".ps1")) {
+        foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+            $p = Join-Path $dir $n
+            if (Test-Path $p) {
+                try { Remove-Item -Path $p -Force -ErrorAction Stop; $deleted += $n } catch { Write-Log -Message ("Could not remove " + $p + ": " + $_.Exception.Message) -Level "WARN" }
+            }
+        }
+    }
+    Write-Log -Message ("Previous version removed: " + ($deleted -join ", "))
+}
+
+function Invoke-UpgradeCleanup {
+    if ([string]::IsNullOrWhiteSpace($ScriptPath)) { return $false }
+    $record = Get-InstallRecord
+    $oldPath = ""
+    if ($record) { $oldPath = $record.AppPath }
+    if ($oldPath -eq "") { $oldPath = Get-RegisteredTaskPath }
+    if ($oldPath -ieq $ScriptPath) {
+        Write-InstallRecord -AppPath $ScriptPath -WorkDir $WorkDir
+        return $false
+    }
+    Write-Log -Message ("Previous install found at '" + $oldPath + "'; migrating history and retiring it")
+    $oldWorkDir = ""
+    if ($record) { $oldWorkDir = $record.WorkDir }
+    if ($oldWorkDir -eq "") { $oldWorkDir = Get-WorkDir -PreferredDir (Split-Path -Parent $oldPath) }
+    $moved = Move-UpgradeHistory -OldWorkDir $oldWorkDir -NewWorkDir $WorkDir
+    if ($moved.Count -gt 0) { Write-Log -Message ("Kept from the previous install: " + ($moved -join ", ")) }
+    try {
+        Register-Integration -TaskName $StartupTaskName
+        Write-Log -Message "Startup task and wue-ack:// handler now point at this version"
+    } catch {
+        Write-Log -Message ("Could not re-point the integration at this version: " + $_.Exception.Message) -Level "WARN"
+    }
+    Remove-OldAppFile -Path $oldPath
+    Write-InstallRecord -AppPath $ScriptPath -WorkDir $WorkDir
+    Show-InfoPopup -Message ("Windows Update Explainer has been updated to v" + $AppVersion + "." + [Environment]::NewLine + [Environment]::NewLine + "The previous version was removed automatically. Your acknowledgment history and settings were kept.")
+    return $true
+}
+
+function Remove-AppFiles {
+    param([string]$Path)
+    $removed = @()
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return $removed }
+    if ($Path.ToLowerInvariant().EndsWith(".exe")) {
+        $argLine = '/c ping -n 4 127.0.0.1 >nul & del /f /q "' + $Path + '"'
+        try {
+            Start-Process -FilePath $env:ComSpec -ArgumentList $argLine -WindowStyle Hidden -ErrorAction Stop
+            $removed += [System.IO.Path]::GetFileName($Path) + " (after this window closes)"
+        } catch {
+            Write-Log -Message ("Could not schedule the removal of the app EXE itself: " + $_.Exception.Message + "; delete it manually") -Level "WARN"
+        }
+        return $removed
+    }
+    $dir = Split-Path -Parent $Path
+    foreach ($n in @("Update-Explainer.ps1", "Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+        $p = Join-Path $dir $n
+        if (Test-Path $p) {
+            try {
+                Remove-Item -Path $p -Force -ErrorAction Stop
+                $removed += $n
+            } catch {
+                Write-Log -Message ("Could not delete " + $p + ": " + $_.Exception.Message) -Level "WARN"
+            }
+        }
+    }
+    try {
+        if (@(Get-ChildItem -Path $dir -Force -ErrorAction Stop).Count -eq 0) {
+            Remove-Item -Path $dir -Force -ErrorAction Stop
+            $removed += "app folder"
+        }
+    } catch { }
+    return $removed
+}
+
 function Invoke-Uninstall {
     $done = @()
     try {
@@ -1027,7 +1207,9 @@ function Invoke-Uninstall {
     } catch {
         Write-Log -Message ("Could not remove the wue-ack:// protocol handler: " + $_.Exception.Message) -Level "WARN"
     }
-    foreach ($f in @($ReportPath, $LogPath, $StatePath, $ConfigPath, $RemoteDbCachePath)) {
+    Clear-InstallRecord
+    $done += "install record"
+    foreach ($f in @($ReportPath, $StatePath, $ConfigPath, $RemoteDbCachePath)) {
         try {
             if (Test-Path $f) {
                 Remove-Item -Path $f -Force -ErrorAction Stop
@@ -1037,7 +1219,14 @@ function Invoke-Uninstall {
             Write-Log -Message ("Could not delete " + $f + ": " + $_.Exception.Message) -Level "WARN"
         }
     }
-    Write-Log -Message ("Uninstalled: " + $(if ($done.Count -gt 0) { $done -join "; " } else { "nothing was registered on this PC" }) + ". Delete the app folder itself to remove the app completely.")
+    Write-Log -Message ("Uninstalled: " + $done -join "; ")
+    $appRemoved = Remove-AppFiles -Path $ScriptPath
+    if ($appRemoved.Count -gt 0) {
+        Write-Log -Message ("App files removed: " + ($appRemoved -join ", "))
+    }
+    try {
+        if (Test-Path $LogPath) { Remove-Item -Path $LogPath -Force -ErrorAction Stop }
+    } catch { }
 }
 
 $ScriptPath = $MyInvocation.MyCommand.Path
@@ -1126,6 +1315,7 @@ try {
     if ($Ack -ne "") {
         exit (Invoke-Ack -Payload $Ack)
     }
+    [void](Invoke-UpgradeCleanup)
     $cfg = Read-Config
     if (-not (Test-Path $ConfigPath)) {
         try { Write-Config -Config $cfg } catch { Write-Log -Message ("Could not write default config: " + $_.Exception.Message) -Level "WARN" }

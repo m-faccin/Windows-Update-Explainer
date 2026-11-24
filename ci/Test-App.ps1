@@ -286,6 +286,55 @@ if ($PSVersionTable.Platform -eq "Win32NT") {
     Write-Host "SKIP  report-id binding test needs Windows APIs (covered by the windows-latest test job)"
 }
 
+Write-Host "== 6g. Upgrade + uninstall lifecycle =="
+Assert ($src -match '\[switch\]\$Uninstall') "CLI exposes -Uninstall"
+Assert ($src -match [regex]::Escape('$InstallRegPath = "HKCU:\Software\Windows-Update-Explainer"')) "install record registry path defined"
+Assert ($src -match 'function Invoke-UpgradeCleanup') "upgrade cleanup function exists"
+Assert ($src -match 'function Get-InstallRecord') "install record reader exists"
+Assert ($src -match 'function Get-RegisteredTaskPath') "registered task path reader exists (upgrades from versions without an install record)"
+Assert ($src -match '\[void\]\(Invoke-UpgradeCleanup\)') "every normal run checks for and retires a previous install"
+Assert ($src -match 'Move-UpgradeHistory -OldWorkDir \$oldWorkDir -NewWorkDir \$WorkDir') "upgrade migrates history to the new work folder"
+Assert ($src -match 'Remove-OldAppFile -Path \$oldPath') "upgrade deletes the previous version's files"
+Assert ($src -notmatch 'delete the folder to remove the app completely') "uninstall no longer leaves the app files behind"
+Assert ($src -match 'function Remove-AppFiles') "uninstall removes the app files themselves"
+Assert ($src -match 'Clear-InstallRecord') "uninstall clears the install record"
+
+$OldDir = Join-Path $TestDir ("old-" + [guid]::NewGuid().ToString("N"))
+$NewDir = Join-Path $TestDir ("new-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $OldDir | Out-Null
+New-Item -ItemType Directory -Path $NewDir | Out-Null
+Set-Content -Path (Join-Path $OldDir "state.json") -Value '{"acknowledgedKbs":["KB5127648"]}' -Encoding UTF8
+Set-Content -Path (Join-Path $OldDir "config.json") -Value '{"ackMode":"manual","ackSeconds":45}' -Encoding UTF8
+Set-Content -Path (Join-Path $OldDir "features.remote.json") -Value '{}' -Encoding UTF8
+Set-Content -Path (Join-Path $OldDir "explainer.log") -Value @("old line 1", "old line 2") -Encoding UTF8
+Set-Content -Path (Join-Path $OldDir "report.html") -Value '<html>stale</html>' -Encoding UTF8
+Set-Content -Path (Join-Path $NewDir "explainer.log") -Value "new line" -Encoding UTF8
+$moved = Move-UpgradeHistory -OldWorkDir $OldDir -NewWorkDir $NewDir
+Assert (@($moved).Count -eq 4 -and $moved -contains "state.json" -and $moved -contains "explainer.log") "upgrade migrates state, config, remote DB cache and log"
+Assert ((Get-Content -Raw (Join-Path $NewDir "state.json")) -match 'KB5127648') "acknowledgment history survives the upgrade"
+$newLog = (Get-Content -Path $LogPath) -join "|"
+Assert ($newLog -match 'old line 1' -and $newLog -match 'old line 2') "old log lines are merged into the app log"
+Assert (-not (Test-Path (Join-Path $OldDir "explainer.log"))) "old log file removed after merging"
+Assert (-not (Test-Path (Join-Path $OldDir "state.json")) -and -not (Test-Path (Join-Path $OldDir "report.html"))) "old work folder left with no generated files"
+Set-Content -Path (Join-Path $OldDir "config.json") -Value '{"ackMode":"auto","ackSeconds":30}' -Encoding UTF8
+$moved2 = @(Move-UpgradeHistory -OldWorkDir $OldDir -NewWorkDir $NewDir)
+Assert ($moved2.Count -eq 0 -and -not (Test-Path (Join-Path $OldDir "config.json"))) "a leftover old file is removed instead of overwritten when the new location already has one"
+Set-Content -Path (Join-Path $NewDir "state.json") -Value '{"acknowledgedKbs":["KB1"]}' -Encoding UTF8
+Assert (@(Move-UpgradeHistory -OldWorkDir $NewDir -NewWorkDir $NewDir).Count -eq 0) "no migration happens when old and new work folders are the same"
+
+if ($PSVersionTable.Platform -eq "Win32NT") {
+    Write-InstallRecord -AppPath (Join-Path $TestDir "newapp.exe") -WorkDir $NewDir
+    $rec = Get-InstallRecord
+    Assert ($null -ne $rec -and $rec.AppPath -like "*newapp.exe" -and $rec.WorkDir -eq $NewDir) "install record roundtrip via HKCU"
+    Clear-InstallRecord
+    Assert ($null -eq (Get-InstallRecord)) "uninstall clears the install record"
+} else {
+    Assert ($null -eq (Get-InstallRecord)) "install record reader is a safe no-op without a registry"
+    Write-InstallRecord -AppPath "x:\y.exe" -WorkDir "x:\wd"
+    Clear-InstallRecord
+    Write-Host "SKIP  registry roundtrip test needs Windows (covered by the windows-latest test job)"
+}
+
 Write-Host "== 7. Hostile DB content is escaped / URIs allowlisted =="
 $evil = Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json
 $evil.updates | Add-Member -MemberType NoteProperty -Name "KB9999999" -Value ([pscustomobject]@{
