@@ -191,7 +191,7 @@ Assert ($html -match "Marked as read - thank you.") "page confirms the ack visib
 Assert ($html -match "bar.className = bar.className \+ ' acked';") "ack bar switches to a visible confirmed state (green)"
 Assert ($html -match '#ackbar\.acked \{ background: #1a7f37; \}') "confirmed-state styling present"
 Assert ($src -notmatch 'Write-Host') "no Write-Host anywhere: PS2EXE -noConsole turns them into modal popups"
-Assert ($src -match 'function Show-InfoPopup') "single first-run install confirmation popup exists"
+Assert ($src -match 'function Show-InfoPopup') "info popup helper exists"
 Assert ($htmlManual -match 'id="ackbtn"') "button still present in manual mode"
 Assert ($htmlManual.Contains("script-src 'sha256-")) "manual report also pins the script hash"
 $htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 45 -ReportId "0123456789ab"
@@ -240,6 +240,13 @@ Assert ($src -match '\[switch\]\$Uninstall') "CLI exposes -Uninstall"
 Assert ($src -match '\[string\]\$AckMode = ""') "CLI exposes -AckMode"
 Assert ($src -match '\[int\]\$AckSeconds = 0') "CLI exposes -AckSeconds"
 
+Write-Host "== 6d2. Acknowledgment gives visible, verified feedback =="
+Assert ($src -match [regex]::Escape('Show-InfoPopup -Message ("Marked as read: "')) "a handled ack confirms visibly with the KBs it marked"
+Assert ($src -match [regex]::Escape('Show-InfoPopup -Message ("This report was already marked as read.')) "an already-acked report gets explicit feedback too"
+Assert ($src -match [regex]::Escape('Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read.')) "a rejected ack explains the reason in an error popup"
+Assert ($src -match [regex]::Escape('Could not save the acknowledgment')) "a failed state save surfaces visibly instead of only in the log"
+Assert ($src -match 'if \(\$newlyAcked\.Count -gt 0\) \{\s*\r?\n\s*if \(-not \$NoPopups\) \{ Show-InfoPopup -Message \("Marked as read') "the success popup is chosen based on what the ack actually marked (suppressed for programmatic callers)"
+
 Write-Host "== 6e1. KB detection from Windows Update history + Get-HotFix =="
 $histList = @(
     [pscustomobject]@{ Id = "KB5000001"; InstalledOn = "2026-10-01" }
@@ -281,15 +288,16 @@ Assert (-not (Test-RemoteDb -RawJson $nonAscii -Candidate ($nonAscii | ConvertFr
 Write-Host "== 6f. Ack report-id binding (accepts the last few reports issued on this PC) =="
 if ($PSVersionTable.Platform -eq "Win32NT") {
     Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
-    $rcGood = Invoke-Ack -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648'
+    $rcGood = Invoke-Ack -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648' -NoPopups
     Assert ($rcGood -eq 0) "ack accepted when the report id matches state.lastReportId (legacy single-id state)"
-    $rcBad = Invoke-Ack -Payload 'wue-ack://ack/ffffffffffff?kbs=KB5127648'
+    $rcBad = Invoke-Ack -Payload 'wue-ack://ack/ffffffffffff?kbs=KB5127648' -NoPopups
     Assert ($rcBad -eq 1) "ack with a foreign report id is rejected"
     Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false -RecentReportIds @("aaaabbbbcccc", "0123456789ab")
-    $rcRecent = Invoke-Ack -Payload 'wue-ack://ack/aaaabbbbcccc?kbs=KB5127648'
+    $rcRecent = Invoke-Ack -Payload 'wue-ack://ack/aaaabbbbcccc?kbs=KB5127648' -NoPopups
     Assert ($rcRecent -eq 0) "ack accepted for any of the recently issued report ids (concurrent/double launch)"
-    $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648'
+    $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648' -NoPopups
     Assert ($rcOld -eq 1) "ack with a report id outside the recent list is rejected"
+    Assert ($src -match '\[switch\]\$NoPopups') "programmatic ack callers can suppress the feedback popups"
     Assert (-not (Test-Path ($StatePath + ".tmp"))) "atomic state write leaves no temp file behind"
     $stateAfter = Get-Content -Raw -Path $StatePath -Encoding UTF8 | ConvertFrom-Json
     Assert ($stateAfter.lastReportId -eq "0123456789ab") "state keeps the report id after a bound ack"
@@ -333,6 +341,30 @@ $moved2 = @(Move-UpgradeHistory -OldWorkDir $OldDir -NewWorkDir $NewDir)
 Assert ($moved2.Count -eq 0 -and -not (Test-Path (Join-Path $OldDir "config.json"))) "a leftover old file is removed instead of overwritten when the new location already has one"
 Set-Content -Path (Join-Path $NewDir "state.json") -Value '{"acknowledgedKbs":["KB1"]}' -Encoding UTF8
 Assert (@(Move-UpgradeHistory -OldWorkDir $NewDir -NewWorkDir $NewDir).Count -eq 0) "no migration happens when old and new work folders are the same"
+
+Write-Host "== 6h. Work folder defaults to the app data dir (no files next to the EXE) =="
+Assert ((Get-DefaultWorkDir) -like "*Windows-Update-Explainer") "default work folder is the LocalApplicationData app data dir"
+Assert ($src -match [regex]::Escape('Get-WorkDir -PreferredDir (Get-DefaultWorkDir) -FallbackDir $ScriptDir')) "the app data dir is preferred; the EXE folder is only a fallback"
+$PrefDir = Join-Path $TestDir ("pref-" + [guid]::NewGuid().ToString("N"))
+$FBDir = Join-Path $TestDir ("fb-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $FBDir | Out-Null
+Assert ((Get-WorkDir -PreferredDir $PrefDir -FallbackDir $FBDir) -eq $PrefDir) "a writable preferred dir is created and used"
+Assert (-not (Test-Path (Join-Path $FBDir ".write-probe"))) "the fallback folder is not even probed when the preferred dir works"
+Assert ((Get-WorkDir -PreferredDir "" -FallbackDir $FBDir) -eq $FBDir) "an empty preferred dir falls through to the fallback"
+Assert ((Get-WorkDir -PreferredDir "" -FallbackDir "") -ne "") "with no usable candidate a work folder path is still returned"
+$LegacyDir = Join-Path $TestDir ("legacy-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $LegacyDir | Out-Null
+Set-Content -Path (Join-Path $LegacyDir "state.json") -Value '{"acknowledgedKbs":["KB9"]}' -Encoding UTF8
+$MigDir = Join-Path $TestDir ("mig-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $MigDir | Out-Null
+$movedLegacy = @(Move-LegacyWorkFiles -OldDir $LegacyDir -NewDir $MigDir)
+Assert ($movedLegacy -contains "state.json" -and (Test-Path (Join-Path $MigDir "state.json"))) "files left next to an older EXE are migrated into the work folder on the first run"
+Assert (-not (Test-Path (Join-Path $LegacyDir "state.json"))) "the legacy copy is removed after migration"
+$CleanDir = Join-Path $TestDir ("clean-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $CleanDir | Out-Null
+Assert (@(Move-LegacyWorkFiles -OldDir $CleanDir -NewDir $NewDir).Count -eq 0) "no migration attempt when the app folder has no generated files"
+Assert (@(Move-LegacyWorkFiles -OldDir "" -NewDir $NewDir).Count -eq 0) "no migration with an empty app folder path"
+Assert ($src -match [regex]::Escape('Move-LegacyWorkFiles -OldDir $ScriptDir -NewDir $WorkDir')) "every run migrates legacy files out of the app folder"
 
 if ($PSVersionTable.Platform -eq "Win32NT") {
     Write-InstallRecord -AppPath (Join-Path $TestDir "newapp.exe") -WorkDir $NewDir
