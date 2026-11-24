@@ -106,12 +106,12 @@ $EmbeddedDbBase64 = ""
 Write-Host "== 6. Render report (mock PC, real DB, skipped months) =="
 $osInfo = [pscustomobject]@{ DisplayVersion = "26H2"; Build = "26300"; UBR = 9818; FullBuild = "26300.9818"; Edition = "Professional"; IsWindows11 = $true; IsInsider = $false }
 $pendingIds = @("KB5127936", "KB5124012")
-$html = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null
+$html = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab"
 Set-Content -Path (Join-Path $TestDir "report.html") -Value $html -Encoding UTF8
 
 Assert ($html -match '<html lang="en">') "html lang attribute"
 Assert ($html -match 'http-equiv="Content-Security-Policy"') "CSP meta tag present"
-Assert ($html -match "script-src 'unsafe-inline'") "CSP allows only inline script"
+Assert ($html -notmatch "script-src 'unsafe-inline'") "CSP uses a per-script hash instead of unsafe-inline"
 Assert ($html -match '<main id="main">') "main landmark"
 Assert ($html -match 'class="skip" href="#main"') "skip link"
 Assert ($html -match 'aria-labelledby="installed-h"') "section aria-labelledby"
@@ -137,35 +137,49 @@ Assert ($expectedStamp -ne "" -and $html.Contains("Feature DB last updated: " + 
 Assert ($html -match 'up to date with the latest known update') "PC reported up to date (UBR 9818 >= 9818)"
 Assert ($html -match 'First run on this PC') "first-run notice"
 
-$html2 = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127648") })
+$html2 = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127648") }) -ReportId "0123456789ab"
 Assert ($html2 -match 'Waiting for your review:</strong> KB5127936, KB5124012') "pending-review notice lists KBs"
 
-Write-Host "== 6b. Acknowledgment UI in the report (default: passive auto after 10 s) =="
+Write-Host "== 6b. Acknowledgment UI in the report (default: automatic after 30 s) =="
 Assert ($html -match 'id="ackbar"') "ack bar present when pending updates exist"
-Assert ($html -match 'wue-ack://ack/[a-f0-9]{12}\?kbs=KB5127936,KB5124012') "ack URL embeds report id + pending KBs"
+Assert ($html -match 'wue-ack://ack/0123456789ab\?kbs=KB5127936,KB5124012') "ack URL embeds report id + pending KBs"
+Assert ($html -match 'id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="wue-ack://ack/0123456789ab\?kbs=KB5127936,KB5124012" data-mode="auto" data-secs="30"') "ack bar carries only validated data attributes"
 Assert ($html -match 'id="ackbtn"') "active 'I've read this' button present"
-Assert ($html -match "var mode = 'auto';") "default mode is auto (passive)"
-Assert ($html -match 'var secs0 = 10;') "passive timer defaults to 10 seconds"
-Assert ($html -match 'automatically after 10 seconds') "banner explains the passive 10 s rule"
+Assert ($html -match 'marks itself as read automatically after 30 seconds') "auto banner explains the 30 s rule"
+Assert ($html -match 'Closing it before 30 seconds leaves the update waiting for review') "auto banner explains the close-before rule"
 Assert ($html -match 'aria-live="polite"') "ack status is aria-live"
 Assert ($html -match 'id="cfgmode"') "in-page mode selector present (changeable at any point)"
+Assert ($html -match '<option value="auto" selected>') "current mode preselected in the selector"
 Assert ($html -match "wue-ack://config\?mode=") "in-page control persists mode via wue-ack://config"
-$htmlNoPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @() -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127936") })
+Assert ($html -notmatch "var url = '") "no server-generated code inside the ack script (fully static, CSP-hashable)"
+$scriptMatch = [regex]::Match($html, '(?s)<script>(.*?)</script>')
+Assert ($scriptMatch.Success) "inline ack script present when updates are pending"
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$scriptHash = [System.Convert]::ToBase64String($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($scriptMatch.Groups[1].Value)))
+$sha.Dispose()
+Assert ($html.Contains("script-src 'sha256-" + $scriptHash + "'")) "CSP script hash matches the inline ack script byte for byte"
+Assert ($html -match 'beforeunload') "manual close confirmation is wired in the script (guarded by mode)"
+Assert ($html -match "var mode = bar") "script reads mode from data attributes"
+$htmlNoPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @() -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127936") }) -ReportId "0123456789ab"
 Assert ($htmlNoPending -notmatch 'id="ackbar"') "no ack bar when nothing pending"
-Assert ($htmlNoPending -notmatch '<script>') "no script at all when nothing pending"
-$htmlEvilPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB5127936", 'KB1";alert(1);//') -Db $db -DbSource "remote" -State $null
+Assert ($htmlNoPending -notmatch '<script') "no script at all when nothing pending"
+Assert ($htmlNoPending -match "script-src 'none'") "CSP forbids scripts entirely when nothing is pending"
+$htmlEvilPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB5127936", 'KB1";alert(1);//') -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab"
 Assert ($htmlEvilPending -notmatch 'alert\(1\);//') "non-KB pending ids are filtered out of the ack URL"
 
 Write-Host "== 6c. Manual (active) ack mode =="
-$htmlManual = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "manual" -AckSeconds 10
-Assert ($htmlManual -match "var mode = 'manual';") "manual mode baked into page"
+$htmlManual = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "manual" -AckSeconds 10 -ReportId "0123456789ab"
+Assert ($htmlManual -match 'data-mode="manual"') "manual mode baked into page"
+Assert ($htmlManual -match '<option value="manual" selected>') "manual option preselected"
 Assert ($htmlManual -match 'Click the button when you have read') "manual banner asks for the click"
+Assert ($htmlManual -match 'Closing the page before that leaves') "manual banner explains close behavior"
+Assert ($htmlManual -notmatch 'marks itself as read automatically') "manual banner promises no auto-ack"
 Assert ($htmlManual -match "if \(mode === 'auto'\) \{") "countdown is guarded by the mode check"
-Assert ($htmlManual -notmatch 'automatically after [0-9]+ seconds') "manual banner promises no auto-ack"
 Assert ($htmlManual -match 'id="ackbtn"') "button still present in manual mode"
-$htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 30
-Assert ($htmlSecs -match 'var secs0 = 30;') "custom seconds baked into page"
-Assert ($htmlSecs -match 'automatically after 30 seconds') "banner shows custom seconds"
+Assert ($htmlManual.Contains("script-src 'sha256-")) "manual report also pins the script hash"
+$htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 45 -ReportId "0123456789ab"
+Assert ($htmlSecs -match 'data-secs="45"') "custom seconds baked into page"
+Assert ($htmlSecs -match 'after 45 seconds') "banner shows custom seconds"
 
 Write-Host "== 6d. Ack/config payload parsing, config file, state pruning =="
 $a1 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127936,KB5124012'
@@ -186,28 +200,54 @@ Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=9999').O
 Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=evil').Ok) "invalid mode rejected"
 Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?x=1').Ok) "unknown parameter rejected"
 $cfgDefault = Read-Config
-Assert ($cfgDefault.ackMode -eq "auto" -and $cfgDefault.ackSeconds -eq 10) "Read-Config defaults to auto/10 when no file"
+Assert ($cfgDefault.ackMode -eq "auto" -and $cfgDefault.ackSeconds -eq 30) "Read-Config defaults to auto/30 when no file"
 Write-Config -Config ([pscustomobject]@{ ackMode = "manual"; ackSeconds = 45 })
 $cfgRead = Read-Config
 Assert ($cfgRead.ackMode -eq "manual" -and $cfgRead.ackSeconds -eq 45) "Write-Config/Read-Config roundtrip"
+Assert (-not (Test-Path ($ConfigPath + ".tmp"))) "atomic config write leaves no temp file behind"
 Set-Content -Path $ConfigPath -Value "not json{" -Encoding UTF8
 $cfgBad = Read-Config
-Assert ($cfgBad.ackMode -eq "auto" -and $cfgBad.ackSeconds -eq 10) "corrupt config falls back to defaults"
+Assert ($cfgBad.ackMode -eq "auto" -and $cfgBad.ackSeconds -eq 30) "corrupt config falls back to defaults"
 Remove-Item -Path $ConfigPath -Force
 Set-Content -Path $ConfigPath -Value '{"ackMode":"weird","ackSeconds":99999}' -Encoding UTF8
 $cfgInvalid = Read-Config
-Assert ($cfgInvalid.ackMode -eq "auto" -and $cfgInvalid.ackSeconds -eq 10) "out-of-range config values fall back to defaults"
+Assert ($cfgInvalid.ackMode -eq "auto" -and $cfgInvalid.ackSeconds -eq 30) "out-of-range config values fall back to defaults"
 Remove-Item -Path $ConfigPath -Force
 $rid1 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
 $rid2 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
 Assert ($rid1 -match '^[a-f0-9]{12}$' -and $rid1 -eq $rid2) "New-ReportId is 12 hex chars and deterministic"
-$pruned = Get-PrunedStateFields -Acknowledged @("KB1", "KB2", "KB3") -PendingShows @{ KB1 = 1; KB9 = 2 } -InstalledIds @("KB1", "KB2")
+$pruned = Get-PrunedStateFields -Acknowledged @("KB1", "KB2", "KB3") -InstalledIds @("KB1", "KB2")
 Assert ($pruned.AcknowledgedKbs.Count -eq 2 -and $pruned.AcknowledgedKbs -contains "KB1" -and $pruned.AcknowledgedKbs -notcontains "KB3") "pruning drops KBs no longer installed"
-Assert ($pruned.PendingShows.Count -eq 1 -and $pruned.PendingShows["KB1"] -eq 1) "pruning drops show counts for uninstalled KBs"
-$shows = Get-PendingShows -State ([pscustomobject]@{ pendingShows = ([pscustomobject]@{ KB1 = 2 }) })
-Assert ($shows.Count -eq 1 -and $shows["KB1"] -eq 2) "Get-PendingShows reads state.pendingShows"
+Assert ($src -notmatch 'pendingShows') "show-counting safety net fully removed"
+Assert ($src -match '\[switch\]\$Uninstall') "CLI exposes -Uninstall"
 Assert ($src -match '\[string\]\$AckMode = ""') "CLI exposes -AckMode"
 Assert ($src -match '\[int\]\$AckSeconds = 0') "CLI exposes -AckSeconds"
+
+Write-Host "== 6e. Remote DB candidate validation =="
+$goodJson = '{"meta":{"updatedAt":"2026-01-02T03:04:05Z"},"updates":{"KB5127648":{"build":"26100.9711","date":"2026-10","cards":[],"knownIssues":[]}}}'
+Assert (Test-RemoteDb -RawJson $goodJson -Candidate ($goodJson | ConvertFrom-Json)) "valid remote DB accepted"
+$badStamp = '{"meta":{"updatedAt":"2026-01-02"},"updates":{}}'
+Assert (-not (Test-RemoteDb -RawJson $badStamp -Candidate ($badStamp | ConvertFrom-Json))) "non-ISO updatedAt rejected"
+$badKey = '{"meta":{"updatedAt":"2026-01-02T03:04:05Z"},"updates":{"evil":{}}}'
+Assert (-not (Test-RemoteDb -RawJson $badKey -Candidate ($badKey | ConvertFrom-Json))) "non-KB update key rejected"
+$bigJson = '{"meta":{},"updates":{}}' + (" " * 300001)
+Assert (-not (Test-RemoteDb -RawJson $bigJson -Candidate ($bigJson | ConvertFrom-Json))) "oversized remote DB rejected"
+$nonAscii = '{"meta":{"updatedAt":"2026-01-02T03:04:05Z"},"updates":{"KB1":{"build":"caf' + [char]0xE9 + '","cards":[],"knownIssues":[],"date":"2026-01"}}}'
+Assert (-not (Test-RemoteDb -RawJson $nonAscii -Candidate ($nonAscii | ConvertFrom-Json))) "non-ASCII remote DB rejected"
+
+Write-Host "== 6f. Ack report-id binding (rejects payloads not issued by this PC's current report) =="
+if ($PSVersionTable.Platform -eq "Win32NT") {
+    Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
+    $rcGood = Invoke-Ack -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648'
+    Assert ($rcGood -eq 0) "ack accepted when the report id matches state.lastReportId"
+    $rcBad = Invoke-Ack -Payload 'wue-ack://ack/ffffffffffff?kbs=KB5127648'
+    Assert ($rcBad -eq 1) "ack with a foreign report id is rejected"
+    Assert (-not (Test-Path ($StatePath + ".tmp"))) "atomic state write leaves no temp file behind"
+    $stateAfter = Get-Content -Raw -Path $StatePath -Encoding UTF8 | ConvertFrom-Json
+    Assert ($stateAfter.lastReportId -eq "0123456789ab") "state keeps the report id after a bound ack"
+} else {
+    Write-Host "SKIP  report-id binding test needs Windows APIs (covered by the windows-latest test job)"
+}
 
 Write-Host "== 7. Hostile DB content is escaped / URIs allowlisted =="
 $evil = Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json
@@ -230,7 +270,7 @@ $evil.updates | Add-Member -MemberType NoteProperty -Name "KB9999999" -Value ([p
         sourceUrl = "javascript:alert(3)"
     })
 }) -Force
-$htmlEvil = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB9999999") -Db $evil -DbSource "remote" -State $null
+$htmlEvil = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB9999999") -Db $evil -DbSource "remote" -State $null -ReportId "0123456789ab"
 Assert ($htmlEvil -match [regex]::Escape('&lt;script&gt;alert(1)&lt;/script&gt;')) "card title HTML-escaped"
 Assert ($htmlEvil -notmatch '<img src=x') "summary cannot inject tags"
 Assert ($htmlEvil -notmatch 'href="javascript:') "no javascript: hrefs rendered"

@@ -29,7 +29,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (pinned)
 
       - name: Run app tests (pwsh 7 is preinstalled on ubuntu-latest)
+        run: pwsh -NoProfile -File ./ci/Test-App.ps1
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (pinned)
+
+      - name: Parse the app under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\app\Update-Explainer.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host ("ERROR line {0}: {1}" -f $_.Extent.StartLineNumber, $_.Message) }
+            exit 1
+          }
+          Write-Host "app/Update-Explainer.ps1 parses cleanly under Windows PowerShell 5.1"
+
+      - name: Run app tests (pwsh 7 is preinstalled on windows-latest)
         run: pwsh -NoProfile -File ./ci/Test-App.ps1
