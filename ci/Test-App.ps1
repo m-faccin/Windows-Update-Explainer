@@ -233,7 +233,7 @@ Assert ($src -match [regex]::Escape('Show-InfoPopup -Message ("Marked as read: "
 Assert ($src -match [regex]::Escape('Show-InfoPopup -Message ("This report was already marked as read.')) "an already-acked report gets explicit feedback too"
 Assert ($src -match [regex]::Escape('Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read.')) "a rejected ack explains the reason in an error popup"
 Assert ($src -match [regex]::Escape('Could not save the acknowledgment')) "a failed state save surfaces visibly instead of only in the log"
-Assert ($src -match 'if \(\$newlyAcked\.Count -gt 0\) \{\s*\r?\n\s*Show-InfoPopup') "the success popup is chosen based on what the ack actually marked"
+Assert ($src -match 'if \(\$newlyAcked\.Count -gt 0\) \{\s*\r?\n\s*if \(-not \$NoPopups\) \{ Show-InfoPopup -Message \("Marked as read') "the success popup is chosen based on what the ack actually marked (suppressed for programmatic callers)"
 
 Write-Host "== 6e1. KB detection from Windows Update history + Get-HotFix =="
 $histList = @(
@@ -276,15 +276,16 @@ Assert (-not (Test-RemoteDb -RawJson $nonAscii -Candidate ($nonAscii | ConvertFr
 Write-Host "== 6f. Ack report-id binding (accepts the last few reports issued on this PC) =="
 if ($PSVersionTable.Platform -eq "Win32NT") {
     Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
-    $rcGood = Invoke-Ack -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648'
+    $rcGood = Invoke-Ack -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648' -NoPopups
     Assert ($rcGood -eq 0) "ack accepted when the report id matches state.lastReportId (legacy single-id state)"
-    $rcBad = Invoke-Ack -Payload 'wue-ack://ack/ffffffffffff?kbs=KB5127648'
+    $rcBad = Invoke-Ack -Payload 'wue-ack://ack/ffffffffffff?kbs=KB5127648' -NoPopups
     Assert ($rcBad -eq 1) "ack with a foreign report id is rejected"
     Write-State -OsInfo $osInfo -AcknowledgedKbs @("KB5127648") -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false -RecentReportIds @("aaaabbbbcccc", "0123456789ab")
-    $rcRecent = Invoke-Ack -Payload 'wue-ack://ack/aaaabbbbcccc?kbs=KB5127648'
+    $rcRecent = Invoke-Ack -Payload 'wue-ack://ack/aaaabbbbcccc?kbs=KB5127648' -NoPopups
     Assert ($rcRecent -eq 0) "ack accepted for any of the recently issued report ids (concurrent/double launch)"
-    $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648'
+    $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648' -NoPopups
     Assert ($rcOld -eq 1) "ack with a report id outside the recent list is rejected"
+    Assert ($src -match '\[switch\]\$NoPopups') "programmatic ack callers can suppress the feedback popups"
     Assert (-not (Test-Path ($StatePath + ".tmp"))) "atomic state write leaves no temp file behind"
     $stateAfter = Get-Content -Raw -Path $StatePath -Encoding UTF8 | ConvertFrom-Json
     Assert ($stateAfter.lastReportId -eq "0123456789ab") "state keeps the report id after a bound ack"

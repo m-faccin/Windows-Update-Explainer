@@ -1272,7 +1272,7 @@ if (@($movedLegacy).Count -gt 0) {
 }
 
 function Invoke-Ack {
-    param([string]$Payload)
+    param([string]$Payload, [switch]$NoPopups)
     $p = $Payload.Trim().Trim('"').Trim("'")
     if ($p -match '^wue-ack://config(\?.*)?$') {
         $cfgRes = ConvertFrom-ConfigPayload -Payload $p
@@ -1290,7 +1290,7 @@ function Invoke-Ack {
     $ackResult = ConvertFrom-AckPayload -Payload $Payload
     if (-not $ackResult.Ok) {
         Write-Log -Message ("Rejected ack payload: " + $ackResult.Error) -Level "WARN"
-        Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $ackResult.Error + [Environment]::NewLine + [Environment]::NewLine + "Open a fresh report by running the app again with -Force, then use the button on that page.")
+        if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $ackResult.Error + [Environment]::NewLine + [Environment]::NewLine + "Open a fresh report by running the app again with -Force, then use the button on that page.") }
         return 1
     }
     $osInfoAck = Get-OsInfo
@@ -1317,7 +1317,7 @@ function Invoke-Ack {
     $knownReportIds = @($knownReportIds | Where-Object { $_ -ne "" } | Select-Object -Unique)
     if ($knownReportIds -notcontains $ackResult.ReportId) {
         Write-Log -Message ("Rejected ack payload: report id is not one of the reports recently issued on this PC (known: " + ($knownReportIds -join ", ") + ")") -Level "WARN"
-        Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "This report page is no longer known to the app (it was replaced by a newer report). Open a fresh report by running the app again with -Force, then use the button on that page.")
+        if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "This report page is no longer known to the app (it was replaced by a newer report). Open a fresh report by running the app again with -Force, then use the button on that page.") }
         return 1
     }
     $installedIds = @($kbListAck | ForEach-Object { $_.Id })
@@ -1333,14 +1333,14 @@ function Invoke-Ack {
         Write-State -OsInfo $osInfoAck -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $stamp -LastReportId $rid -StartupRegistered $startupReg -RecentReportIds $recentAckIds
     } catch {
         Write-Log -Message ("Could not save the acknowledgment: " + $_.Exception.Message) -Level "ERROR"
-        Show-ErrorPopup -Message ("Windows Update Explainer could not save the acknowledgment." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $_.Exception.Message + [Environment]::NewLine + [Environment]::NewLine + "Details are in explainer.log. Try again from a fresh report (-Force).")
+        if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not save the acknowledgment." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $_.Exception.Message + [Environment]::NewLine + [Environment]::NewLine + "Details are in explainer.log. Try again from a fresh report (-Force).") }
         return 1
     }
     Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }))
     if ($newlyAcked.Count -gt 0) {
-        Show-InfoPopup -Message ("Marked as read: " + ($newlyAcked -join ", ") + "." + [Environment]::NewLine + [Environment]::NewLine + "These updates will not be reported again. You can close the report page.")
+        if (-not $NoPopups) { Show-InfoPopup -Message ("Marked as read: " + ($newlyAcked -join ", ") + "." + [Environment]::NewLine + [Environment]::NewLine + "These updates will not be reported again. You can close the report page.") }
     } else {
-        Show-InfoPopup -Message ("This report was already marked as read. Nothing was left to do - you can close the report page.")
+        if (-not $NoPopups) { Show-InfoPopup -Message ("This report was already marked as read. Nothing was left to do - you can close the report page.") }
     }
     return 0
 }
