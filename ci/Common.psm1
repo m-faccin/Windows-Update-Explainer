@@ -99,14 +99,14 @@ function Get-FreshnessStampUtc {
 }
 
 function Set-FreshnessStamp {
-    param([Parameter(Mandatory = $true)][object]$Db)
-    if ($null -eq $Db) { throw "Cannot stamp a null database" }
-    $metaProp = $Db.PSObject.Properties["meta"]
+    param([Parameter(Mandatory = $true)][object]$Database)
+    if ($null -eq $Database) { throw "Cannot stamp a null database" }
+    $metaProp = $Database.PSObject.Properties["meta"]
     if (-not $metaProp -or -not $metaProp.Value) {
-        $Db | Add-Member -MemberType NoteProperty -Name "meta" -Value ([pscustomobject]@{}) -Force
+        $Database | Add-Member -MemberType NoteProperty -Name "meta" -Value ([pscustomobject]@{}) -Force
     }
-    $Db.meta.updatedAt = Get-FreshnessStampUtc
-    return $Db.meta.updatedAt
+    $Database.meta.updatedAt = Get-FreshnessStampUtc
+    return $Database.meta.updatedAt
 }
 
 function Test-Card {
@@ -190,11 +190,11 @@ function Test-KnownIssue {
 
 function Test-DatabaseObject {
     param(
-        [Parameter(Mandatory = $true)][object]$Db,
+        [Parameter(Mandatory = $true)][object]$Database,
         [int]$MaxBytes = $script:MaxDbBytes
     )
-    if ($null -eq $Db) { throw "Database object is null" }
-    $serialized = $Db | ConvertTo-Json -Depth 16
+    if ($null -eq $Database) { throw "Database object is null" }
+    $serialized = $Database | ConvertTo-Json -Depth 16
     $nonAscii = 0
     foreach ($ch in $serialized.ToCharArray()) {
         if ([int]$ch -gt 127) { $nonAscii++ }
@@ -206,22 +206,23 @@ function Test-DatabaseObject {
     if ($byteCount -gt $MaxBytes) {
         throw ("Database size " + $byteCount + " bytes exceeds the hard ceiling of " + $MaxBytes + " bytes (250 KB)")
     }
-    $metaProp = $Db.PSObject.Properties["meta"]
+    $metaProp = $Database.PSObject.Properties["meta"]
     if (-not $metaProp -or -not $metaProp.Value) { throw "Database is missing 'meta'" }
     foreach ($m in @("latestAppVersion", "downloadUrl", "changelog")) {
-        if (-not $Db.meta.PSObject.Properties[$m]) { throw ("meta is missing '" + $m + "'") }
+        if (-not $Database.meta.PSObject.Properties[$m]) { throw ("meta is missing '" + $m + "'") }
     }
-    $uaProp = $Db.meta.PSObject.Properties["updatedAt"]
+    $uaProp = $Database.meta.PSObject.Properties["updatedAt"]
     if (-not $uaProp -or $null -eq $uaProp.Value -or ([string]$uaProp.Value).Trim() -eq "") {
         throw "meta is missing 'updatedAt' (required ISO-8601 UTC stamp, e.g. 2026-11-23T14:00:00Z)"
     }
     $ua = [string]$uaProp.Value
+    if ($uaProp.Value -is [datetime]) { $ua = $uaProp.Value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
     if ($ua -notmatch $script:UpdatedAtRegex) {
         throw ("meta.updatedAt '" + $ua + "' must match " + $script:UpdatedAtRegex + " (yyyy-MM-ddTHH:mm:ssZ, UTC)")
     }
-    $versionsProp = $Db.PSObject.Properties["versions"]
+    $versionsProp = $Database.PSObject.Properties["versions"]
     if (-not $versionsProp -or -not $versionsProp.Value) { throw "Database is missing 'versions'" }
-    $updatesProp = $Db.PSObject.Properties["updates"]
+    $updatesProp = $Database.PSObject.Properties["updates"]
     if (-not $updatesProp -or -not $updatesProp.Value) { throw "Database is missing 'updates'" }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($v in $versionsProp.Value.PSObject.Properties) {
@@ -287,9 +288,9 @@ function Test-Database {
             throw ("Database file " + $Path + " contains " + $nonAscii + " non-ASCII character(s), e.g. " + ($samples -join ", ") + "; all curated text must be pure ASCII")
         }
         $db = $raw | ConvertFrom-Json
-        return (Test-DatabaseObject -Db $db -MaxBytes $MaxBytes)
+        return (Test-DatabaseObject -Database $db -MaxBytes $MaxBytes)
     }
-    return (Test-DatabaseObject -Db $InputObject -MaxBytes $MaxBytes)
+    return (Test-DatabaseObject -Database $InputObject -MaxBytes $MaxBytes)
 }
 
 Export-ModuleMember -Function @(

@@ -1,21 +1,23 @@
 param(
     [switch]$Force,
     [switch]$Quiet,
-    [switch]$RefreshDb
+    [switch]$RefreshDb,
+    [switch]$Boot,
+    [switch]$RegisterStartup,
+    [string]$Ack = "",
+    [string]$AckMode = "",
+    [int]$AckSeconds = 0
 )
 
-$AppVersion = "1.1.0"
+$AppVersion = "2.0.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
+$StartupTaskName = "Windows Update Explainer"
+# __EMBEDDED_DB_MARKER__: packaging/Build-Exe.ps1 replaces the next line with the base64 of app/features.json
+$EmbeddedDbBase64 = ""
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
-$BundledDbPath = Join-Path $ScriptDir "features.json"
-$RemoteDbCachePath = Join-Path $ScriptDir "features.remote.json"
-$StatePath = Join-Path $ScriptDir "state.json"
-$LogPath = Join-Path $ScriptDir "explainer.log"
-$ReportPath = Join-Path $ScriptDir "report.html"
+$MonthNames = @("", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
@@ -26,7 +28,7 @@ function Write-Log {
 
 function Show-ErrorPopup {
     param([string]$Message)
-    if ($Quiet) { return }
+    if ($Quiet -or $Boot) { return }
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [void][System.Windows.Forms.MessageBox]::Show($Message, "Windows Update Explainer - error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
@@ -35,10 +37,77 @@ function Show-ErrorPopup {
     }
 }
 
+function Test-SafeUri {
+    param([string]$Uri)
+    if ([string]::IsNullOrWhiteSpace($Uri)) { return $false }
+    $u = $Uri.Trim()
+    if ($u -match '[\x00-\x20\x7f]') { return $false }
+    if ($u -match '^https://\S+$') { return $true }
+    if ($u -match '^ms-settings:[a-z0-9\-]+$') { return $true }
+    return $false
+}
+
+function Get-HeaderValue {
+    param($Headers, [string]$Name)
+    if ($null -eq $Headers) { return "" }
+    try {
+        $v = $Headers[$Name]
+        if ($null -ne $v) {
+            if ($v -is [System.Collections.IEnumerable] -and $v -isnot [string]) {
+                return ((@($v) | ForEach-Object { [string]$_ }) -join ",")
+            }
+            return [string]$v
+        }
+    } catch { }
+    try {
+        foreach ($kv in $Headers) {
+            if ($kv.Key -eq $Name) {
+                $val = $kv.Value
+                if ($val -is [System.Collections.IEnumerable] -and $val -isnot [string]) {
+                    return ((@($val) | ForEach-Object { [string]$_ }) -join ",")
+                }
+                return [string]$val
+            }
+        }
+    } catch { }
+    return ""
+}
+
+function Get-RemoteDbStamp {
+    param([string]$Url)
+    try {
+        $resp = Invoke-WebRequest -Uri $Url -Method Head -TimeoutSec $DbRefreshTimeoutSec -UseBasicParsing -ErrorAction Stop
+        $etag = Get-HeaderValue -Headers $resp.Headers -Name "ETag"
+        if ($etag -ne "") { return ("E:" + $etag) }
+        $lm = Get-HeaderValue -Headers $resp.Headers -Name "Last-Modified"
+        if ($lm -ne "") { return ("L:" + $lm) }
+    } catch {
+        Write-Log -Message ("DB freshness check failed (" + $_.Exception.Message + ")") -Level "WARN"
+    }
+    return ""
+}
+
 function ConvertTo-SafeArray {
     param($Value)
     if ($null -eq $Value) { return @() }
     return @($Value)
+}
+
+function Get-WorkDir {
+    param([string]$PreferredDir)
+    $probe = Join-Path $PreferredDir ".write-probe"
+    try {
+        Set-Content -Path $probe -Value "probe" -ErrorAction Stop
+        Remove-Item -Path $probe -Force -ErrorAction SilentlyContinue
+        return $PreferredDir
+    } catch {
+        $base = [Environment]::GetFolderPath("LocalApplicationData")
+        if ($base -eq "") { $base = $env:TEMP }
+        $dir = Join-Path $base "Windows-Update-Explainer"
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Write-Log -Message ("App folder is not writable; using " + $dir + " for report/log/state") -Level "WARN"
+        return $dir
+    }
 }
 
 function Get-OsInfo {
@@ -101,54 +170,228 @@ function Read-State {
     return $null
 }
 
-function Get-FeatureDb {
-    $db = $null
-    $source = "bundled"
-    $wantDownload = ($FeatureDbUrl -ne "") -and ($RefreshDb -or -not (Test-Path $RemoteDbCachePath))
-    if ($wantDownload) {
-        try {
-            Write-Log -Message ("Downloading feature DB from " + $FeatureDbUrl + " (timeout " + $DbRefreshTimeoutSec + "s)")
-            $raw = Invoke-WebRequest -Uri $FeatureDbUrl -TimeoutSec $DbRefreshTimeoutSec -UseBasicParsing -ErrorAction Stop
-            $candidate = $raw.Content | ConvertFrom-Json -ErrorAction Stop
-            if ($candidate -and $candidate.PSObject.Properties["meta"] -and $candidate.meta -and $candidate.PSObject.Properties["updates"] -and $candidate.updates) {
-                Set-Content -Path $RemoteDbCachePath -Value $raw.Content -Encoding UTF8
-                $db = $candidate
-                $source = "remote"
-                Write-Log -Message "Remote feature DB downloaded and cached"
-            } else {
-                Write-Log -Message "Remote DB missing meta/updates; using bundled copy" -Level "WARN"
+function Write-State {
+    param($OsInfo, $AcknowledgedKbs, $PendingShows, [string]$RemoteDbStamp, [string]$LastReportId, [bool]$StartupRegistered)
+    $newState = [pscustomobject]@{
+        lastRun = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+        displayVersion = $OsInfo.DisplayVersion
+        fullBuild = $OsInfo.FullBuild
+        acknowledgedKbs = @($AcknowledgedKbs)
+        pendingShows = $PendingShows
+        remoteDbStamp = $RemoteDbStamp
+        lastReportId = $LastReportId
+        startupTaskRegistered = $StartupRegistered
+    }
+    Set-Content -Path $StatePath -Value ($newState | ConvertTo-Json -Depth 8) -Encoding UTF8
+}
+
+function Get-PendingShows {
+    param($State)
+    $h = @{}
+    if ($State) {
+        $p = Get-CardProperty $State "pendingShows"
+        if ($p) {
+            foreach ($prop in $p.PSObject.Properties) {
+                $v = 0
+                try { $v = [int]$prop.Value } catch { $v = 0 }
+                $h[$prop.Name] = $v
             }
-        } catch {
-            Write-Log -Message ("DB refresh failed (" + $_.Exception.Message + "); using bundled copy") -Level "WARN"
         }
     }
-    if (-not $db -and $FeatureDbUrl -ne "" -and (Test-Path $RemoteDbCachePath)) {
+    return $h
+}
+
+function Get-PrunedStateFields {
+    param($Acknowledged, $PendingShows, $InstalledIds, [int]$MaxAck = 200)
+    $ack = @()
+    foreach ($kb in @($Acknowledged)) {
+        if ($InstalledIds -contains $kb -and $ack -notcontains $kb) { $ack += $kb }
+    }
+    if ($ack.Count -gt $MaxAck) { $ack = @($ack | Select-Object -Last $MaxAck) }
+    $shows = @{}
+    foreach ($k in @($PendingShows.Keys)) {
+        if ($InstalledIds -contains $k) { $shows[$k] = $PendingShows[$k] }
+    }
+    return [pscustomobject]@{ AcknowledgedKbs = @($ack); PendingShows = $shows }
+}
+
+function ConvertFrom-AckPayload {
+    param([string]$Payload)
+    $p = $Payload.Trim().Trim('"').Trim("'")
+    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{8,64})(\?kbs=([A-Za-z0-9,%=]+))?$') {
+        return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://ack/<id>?kbs=..."; ReportId = ""; Kbs = @() }
+    }
+    $rid = $Matches[1]
+    $kbs = @()
+    if ($Matches[3] -and $Matches[3] -ne "") {
+        $raw = [System.Net.WebUtility]::UrlDecode($Matches[3])
+        if ($raw -notmatch '^KB\d+(,KB\d+)*$') {
+            return [pscustomobject]@{ Ok = $false; Error = "kbs list must be a comma-separated list of KB ids"; ReportId = $rid; Kbs = @() }
+        }
+        $kbs = @($raw -split "," | ForEach-Object { $_.ToUpperInvariant() })
+        if ($kbs.Count -gt 50) {
+            return [pscustomobject]@{ Ok = $false; Error = "too many KBs in one ack (max 50)"; ReportId = $rid; Kbs = @() }
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Error = ""; ReportId = $rid; Kbs = @($kbs) }
+}
+
+function New-ReportId {
+    param([string]$Input)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Input))
+        return ([System.BitConverter]::ToString($bytes) -replace "-", "").Substring(0, 12).ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Limit-LogSize {
+    try {
+        if (Test-Path $LogPath) {
+            $f = Get-Item -Path $LogPath
+            if ($f.Length -gt 524288) {
+                $lines = Get-Content -Path $LogPath -Tail 2000
+                Set-Content -Path $LogPath -Value $lines -Encoding UTF8
+                Write-Log -Message "Log exceeded 512 KB; truncated to the last 2000 lines" -Level "WARN"
+            }
+        }
+    } catch { }
+}
+
+function Read-Config {
+    $cfg = [pscustomobject]@{ ackMode = "auto"; ackSeconds = 10 }
+    if (Test-Path $ConfigPath) {
         try {
-            $db = Get-Content -Raw -Path $RemoteDbCachePath -Encoding UTF8 | ConvertFrom-Json
-            if ($db -and $db.PSObject.Properties["meta"] -and $db.meta -and $db.PSObject.Properties["updates"]) {
-                $source = "remote-cache"
-            } else {
-                $db = $null
+            $raw = Get-Content -Raw -Path $ConfigPath -Encoding UTF8 | ConvertFrom-Json
+            $m = [string](Get-CardProperty $raw "ackMode")
+            if ($m -eq "auto" -or $m -eq "manual") { $cfg.ackMode = $m }
+            $s = Get-CardProperty $raw "ackSeconds"
+            if ($null -ne $s) {
+                $n = 0
+                try { $n = [int]$s } catch { $n = 0 }
+                if ($n -ge 3 -and $n -le 3600) { $cfg.ackSeconds = $n }
             }
         } catch {
-            Write-Log -Message "Cached remote DB unreadable; using bundled copy" -Level "WARN"
-            $db = $null
+            Write-Log -Message ("Config file unreadable, using defaults: " + $_.Exception.Message) -Level "WARN"
+        }
+    }
+    return $cfg
+}
+
+function Write-Config {
+    param($Config)
+    Set-Content -Path $ConfigPath -Value ($Config | ConvertTo-Json -Depth 4) -Encoding UTF8
+}
+
+function ConvertFrom-ConfigPayload {
+    param([string]$Payload)
+    $p = $Payload.Trim().Trim('"').Trim("'")
+    if ($p -notmatch '^wue-ack://config\?(.+)$') {
+        return [pscustomobject]@{ Ok = $false; Error = "not a wue-ack://config?... payload"; Mode = ""; Seconds = -1 }
+    }
+    $pairs = $Matches[1] -split "&"
+    if ($pairs.Count -lt 1 -or $pairs.Count -gt 2) {
+        return [pscustomobject]@{ Ok = $false; Error = "config query must have 1-2 parameters"; Mode = ""; Seconds = -1 }
+    }
+    $mode = ""
+    $secs = -1
+    foreach ($pair in $pairs) {
+        if ($pair -match '^mode=(auto|manual)$') {
+            $mode = $Matches[1]
+        } elseif ($pair -match '^secs=([0-9]{1,4})$') {
+            $secs = 0
+            try { $secs = [int]$Matches[1] } catch { $secs = -1 }
+        } else {
+            return [pscustomobject]@{ Ok = $false; Error = ("bad query parameter '" + $pair + "'"); Mode = ""; Seconds = -1 }
+        }
+    }
+    if ($mode -eq "" -and $secs -lt 0) {
+        return [pscustomobject]@{ Ok = $false; Error = "config query is empty"; Mode = ""; Seconds = -1 }
+    }
+    if ($secs -ge 0 -and ($secs -lt 3 -or $secs -gt 3600)) {
+        return [pscustomobject]@{ Ok = $false; Error = "secs must be 3-3600"; Mode = ""; Seconds = -1 }
+    }
+    return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs }
+}
+
+function Get-FeatureDb {
+    param([string]$CachedStamp)
+    $db = $null
+    $source = "bundled"
+    $newStamp = $CachedStamp
+    if ($FeatureDbUrl -ne "") {
+        $remoteStamp = Get-RemoteDbStamp -Url $FeatureDbUrl
+        if ($remoteStamp -ne "") { $newStamp = $remoteStamp }
+        $cacheExists = Test-Path $RemoteDbCachePath
+        $wantDownload = $RefreshDb -or (-not $cacheExists) -or (($remoteStamp -ne "") -and ($remoteStamp -ne $CachedStamp))
+        if ($wantDownload) {
+            try {
+                Write-Log -Message ("Downloading feature DB from " + $FeatureDbUrl + " (timeout " + $DbRefreshTimeoutSec + "s)")
+                $raw = Invoke-WebRequest -Uri $FeatureDbUrl -TimeoutSec $DbRefreshTimeoutSec -UseBasicParsing -ErrorAction Stop
+                $candidate = $raw.Content | ConvertFrom-Json -ErrorAction Stop
+                if ($candidate -and $candidate.PSObject.Properties["meta"] -and $candidate.meta -and $candidate.PSObject.Properties["updates"] -and $candidate.updates) {
+                    $tmp = $RemoteDbCachePath + ".tmp"
+                    Set-Content -Path $tmp -Value $raw.Content -Encoding UTF8
+                    Move-Item -Path $tmp -Destination $RemoteDbCachePath -Force
+                    $db = $candidate
+                    $source = "remote"
+                    Write-Log -Message "Remote feature DB downloaded and cached"
+                } else {
+                    Write-Log -Message "Remote DB missing meta/updates; keeping existing copy" -Level "WARN"
+                }
+            } catch {
+                Write-Log -Message ("DB refresh failed (" + $_.Exception.Message + "); falling back to cached/bundled copy") -Level "WARN"
+            }
+        } else {
+            Write-Log -Message "Remote feature DB unchanged (stamp match); using cached copy"
+        }
+        if (-not $db -and $cacheExists) {
+            try {
+                $db = Get-Content -Raw -Path $RemoteDbCachePath -Encoding UTF8 | ConvertFrom-Json
+                if ($db -and $db.PSObject.Properties["meta"] -and $db.meta -and $db.PSObject.Properties["updates"] -and $db.updates) {
+                    $source = "remote-cache"
+                } else {
+                    $db = $null
+                }
+            } catch {
+                Write-Log -Message "Cached remote DB unreadable; using bundled copy" -Level "WARN"
+                $db = $null
+            }
         }
     }
     if (-not $db) {
-        if (-not (Test-Path $BundledDbPath)) {
-            throw ("Bundled feature database not found: " + $BundledDbPath)
+        if (Test-Path $BundledDbPath) {
+            $db = Get-Content -Raw -Path $BundledDbPath -Encoding UTF8 | ConvertFrom-Json
+            $source = "bundled"
+        } elseif ($EmbeddedDbBase64 -ne "") {
+            try {
+                $text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($EmbeddedDbBase64))
+                $db = $text | ConvertFrom-Json
+                $source = "embedded"
+            } catch {
+                Write-Log -Message ("Embedded DB decode failed: " + $_.Exception.Message) -Level "WARN"
+            }
         }
-        $db = Get-Content -Raw -Path $BundledDbPath -Encoding UTF8 | ConvertFrom-Json
-        $source = "bundled"
     }
-    return [pscustomobject]@{ Db = $db; Source = $source }
+    if (-not $db) {
+        throw ("No feature database available (looked for " + $BundledDbPath + " and an embedded copy)")
+    }
+    return [pscustomobject]@{ Db = $db; Source = $source; RemoteStamp = $newStamp }
 }
 
 function Esc {
     param([string]$Text)
     if ($null -eq $Text) { return "" }
     return [System.Net.WebUtility]::HtmlEncode($Text)
+}
+
+function ConvertTo-IsoStamp {
+    param($Value)
+    if ($null -eq $Value) { return "" }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
+    return [string]$Value
 }
 
 function Get-CardProperty {
@@ -159,26 +402,97 @@ function Get-CardProperty {
     return $null
 }
 
+function ConvertTo-MonthLabel {
+    param([string]$Key)
+    if ($Key -match '^(\d{4})-(\d{2})$') {
+        $m = 0
+        try { $m = [int]$Matches[2] } catch { $m = 0 }
+        if ($m -ge 1 -and $m -le 12) { return ($MonthNames[$m] + " " + $Matches[1]) }
+    }
+    return "Unknown date"
+}
+
+function Get-KbMonthKey {
+    param($Kb, $Db)
+    if ($Db -and $Db.PSObject.Properties["updates"] -and $Db.updates) {
+        $uProp = $Db.updates.PSObject.Properties[$Kb.Id]
+        if ($uProp) {
+            $d = [string](Get-CardProperty $uProp.Value "date")
+            if ($d -match '^\d{4}-\d{2}') { return $d.Substring(0, 7) }
+        }
+    }
+    if ($Kb.InstalledOn -match '^\d{4}-\d{2}') { return $Kb.InstalledOn.Substring(0, 7) }
+    return "unknown"
+}
+
+function Get-KbGroups {
+    param($KbList, $Db)
+    $groups = @{}
+    $order = @()
+    foreach ($kb in $KbList) {
+        $key = Get-KbMonthKey -Kb $kb -Db $Db
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = @()
+            $order += $key
+        }
+        $groups[$key] = $groups[$key] + $kb
+    }
+    $sortedKeys = $order | Sort-Object -Descending -Property @{ Expression = { if ($_ -match '^\d{4}-\d{2}$') { $_ } else { "0000-00" } } }
+    $result = @()
+    foreach ($k in $sortedKeys) {
+        $kbs = @($groups[$k]) | Sort-Object -Property @{ Expression = { [int]($_.Id -replace '^KB', '') } } -Descending
+        $result += [pscustomobject]@{ Key = $k; Label = (ConvertTo-MonthLabel -Key $k); Kbs = @($kbs) }
+    }
+    return $result
+}
+
+function Get-LatestDbUpdate {
+    param($Db, [string]$MajorBuild)
+    $best = $null
+    if (-not ($Db -and $Db.PSObject.Properties["updates"] -and $Db.updates)) { return $null }
+    if ($MajorBuild -eq "") { return $null }
+    foreach ($u in $Db.updates.PSObject.Properties) {
+        $upd = $u.Value
+        if (-not $upd) { continue }
+        $buildStr = [string](Get-CardProperty $upd "build")
+        foreach ($m in [regex]::Matches($buildStr, '(\d{5})\.(\d+)')) {
+            if ($m.Groups[1].Value -eq $MajorBuild) {
+                $ubr = 0
+                try { $ubr = [int]$m.Groups[2].Value } catch { $ubr = 0 }
+                if ($null -eq $best -or $ubr -gt $best.Ubr) {
+                    $best = [pscustomobject]@{
+                        Kb = $u.Name
+                        Date = [string](Get-CardProperty $upd "date")
+                        Ubr = $ubr
+                        Build = ($m.Groups[1].Value + "." + $m.Groups[2].Value)
+                    }
+                }
+            }
+        }
+    }
+    return $best
+}
+
 function Render-CardHtml {
-    param($Card, [System.Text.StringBuilder]$Sb)
+    param($Card, [System.Text.StringBuilder]$Sb, [string]$Heading = "h5")
     $title = Esc ([string](Get-CardProperty $Card "title"))
     $summary = Esc ([string](Get-CardProperty $Card "summary"))
     $category = Esc ([string](Get-CardProperty $Card "category"))
-    $uri = Get-CardProperty $Card "msSettingsUri"
-    $source = Get-CardProperty $Card "sourceUrl"
+    $uri = [string](Get-CardProperty $Card "msSettingsUri")
+    $source = [string](Get-CardProperty $Card "sourceUrl")
     $gradual = (Get-CardProperty $Card "gradualRollout") -eq $true
     [void]$Sb.AppendLine('<div class="card">')
-    [void]$Sb.AppendLine(('<div class="card-head"><span class="cat">{0}</span><h3>{1}</h3></div>') -f $category, $title)
+    [void]$Sb.AppendLine((('<div class="card-head"><span class="cat">{0}</span><' + $Heading + '>{1}</' + $Heading + '></div>') -f $category, $title))
     [void]$Sb.AppendLine(('<p>{0}</p>') -f $summary)
     if ($gradual) {
         [void]$Sb.AppendLine('<span class="badge">May not be visible on your device yet (gradual rollout)</span>')
     }
     [void]$Sb.AppendLine('<div class="card-links">')
-    if ($uri -and ([string]$uri).Trim() -ne "") {
-        [void]$Sb.AppendLine(('<a class="btn" href="{0}">Open Settings</a>') -f (Esc ([string]$uri)))
+    if ((Test-SafeUri -Uri $uri)) {
+        [void]$Sb.AppendLine(('<a class="btn" href="{0}">Open Settings</a>') -f (Esc $uri))
     }
-    if ($source -and ([string]$source).Trim() -ne "") {
-        [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener">Source</a>') -f (Esc ([string]$source)))
+    if ((Test-SafeUri -Uri $source)) {
+        [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener noreferrer">Source</a>') -f (Esc $source))
     }
     [void]$Sb.AppendLine('</div>')
     [void]$Sb.AppendLine('</div>')
@@ -189,12 +503,12 @@ function Render-StubCardHtml {
     $kbPage = "https://support.microsoft.com/help/" + $KbId
     $winCentralSearch = "https://thewincentral.com/?s=" + $KbId
     [void]$Sb.AppendLine('<div class="card stub">')
-    [void]$Sb.AppendLine(('<div class="card-head"><span class="cat">pending</span><h3>{0} - explanations pending</h3></div>') -f (Esc $KbId))
+    [void]$Sb.AppendLine(('<div class="card-head"><span class="cat">pending</span><h5>{0} - explanations pending</h5></div>') -f (Esc $KbId))
     [void]$Sb.AppendLine('<p>No curated explanation is available for this update yet. Use the links below: Microsoft''s official KB page, a WinCentral search for this KB, or Windows Update itself.</p>')
     [void]$Sb.AppendLine('<div class="card-links">')
-    [void]$Sb.AppendLine(('<a class="btn" href="ms-settings:windowsupdate">Open Windows Update</a>') )
-    [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener">Microsoft KB page</a>') -f (Esc $kbPage))
-    [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener">WinCentral search</a>') -f (Esc $winCentralSearch))
+    [void]$Sb.AppendLine('<a class="btn" href="ms-settings:windowsupdate">Open Windows Update</a>')
+    [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener noreferrer">Microsoft KB page</a>') -f (Esc $kbPage))
+    [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener noreferrer">WinCentral search</a>') -f (Esc $winCentralSearch))
     [void]$Sb.AppendLine('</div>')
     [void]$Sb.AppendLine('</div>')
 }
@@ -204,34 +518,76 @@ function Render-KnownIssueHtml {
     $title = Esc ([string](Get-CardProperty $Issue "title"))
     $detail = Esc ([string](Get-CardProperty $Issue "detail"))
     $status = Esc ([string](Get-CardProperty $Issue "status"))
-    $source = Get-CardProperty $Issue "sourceUrl"
+    $source = [string](Get-CardProperty $Issue "sourceUrl")
     if ($status -eq "") { $status = "open" }
     [void]$Sb.AppendLine(('<div class="issue issue-{0}">') -f $status.ToLowerInvariant())
-    [void]$Sb.AppendLine(('<strong>{0}</strong> <span class="status">[{1}]</span>') -f $title, $status)
+    [void]$Sb.AppendLine((('<strong>{0}</strong> <span class="status">[{1}]</span>') -f $title, $status))
     [void]$Sb.AppendLine(('<p>{0}</p>') -f $detail)
-    if ($source -and ([string]$source).Trim() -ne "") {
-        [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener">Source</a>') -f (Esc ([string]$source)))
+    if ((Test-SafeUri -Uri $source)) {
+        [void]$Sb.AppendLine(('<a class="srclink" href="{0}" target="_blank" rel="noopener noreferrer">Source</a>') -f (Esc $source))
     }
     [void]$Sb.AppendLine('</div>')
 }
 
+function Render-KbHtml {
+    param($Kb, [bool]$IsNew, $Db, [System.Text.StringBuilder]$Sb)
+    [void]$Sb.AppendLine(('<article class="kb" id="kb-' + $Kb.Id + '">'))
+    $kbTitle = $Kb.Id
+    if ($Kb.InstalledOn -ne "") { $kbTitle = $kbTitle + " (" + $Kb.InstalledOn + ")" }
+    [void]$Sb.AppendLine(('<h4>' + (Esc $kbTitle)))
+    if ($IsNew) { [void]$Sb.AppendLine('<span class="newbadge">NEW</span>') }
+    [void]$Sb.AppendLine('</h4>')
+    $rendered = $false
+    if ($Db.PSObject.Properties["updates"] -and $Db.updates) {
+        $uProp = $Db.updates.PSObject.Properties[$Kb.Id]
+        if ($uProp) {
+            $upd = $uProp.Value
+            $b = [string](Get-CardProperty $upd "build")
+            $d = [string](Get-CardProperty $upd "date")
+            $parts = @()
+            if ($d -ne "") { $parts += $d }
+            if ($b -ne "") { $parts += $b }
+            $meta = $parts -join " - "
+            if ($meta -ne "") { [void]$Sb.AppendLine(('<div class="kbmeta">' + (Esc $meta) + '</div>')) }
+            foreach ($card in (ConvertTo-SafeArray (Get-CardProperty $upd "cards"))) {
+                if ($card) { Render-CardHtml -Card $card -Sb $Sb; $rendered = $true }
+            }
+        }
+    }
+    if (-not $rendered) {
+        Render-StubCardHtml -KbId $Kb.Id -Sb $Sb
+    }
+    [void]$Sb.AppendLine('</article>')
+}
+
 function New-ReportHtml {
-    param($OsInfo, $KbList, $NewKbIds, $Db, [string]$DbSource, $State)
+    param($OsInfo, $KbList, $PendingKbIds, $Db, [string]$DbSource, $State, [string]$AckMode = "auto", [int]$AckSeconds = 10)
+    $ackModeSafe = "auto"
+    if ($AckMode -eq "manual") { $ackModeSafe = "manual" }
+    $ackSecsSafe = 10
+    try {
+        $n = [int]$AckSeconds
+        if ($n -ge 3 -and $n -le 3600) { $ackSecsSafe = $n }
+    } catch { }
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('<!DOCTYPE html>')
     [void]$sb.AppendLine('<html lang="en">')
     [void]$sb.AppendLine('<head>')
     [void]$sb.AppendLine('<meta charset="utf-8">')
     [void]$sb.AppendLine('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    [void]$sb.AppendLine('<meta http-equiv="Content-Security-Policy" content="default-src ''none''; script-src ''unsafe-inline''; style-src ''unsafe-inline''; img-src ''self'' data:; base-uri ''none''; form-action ''none''">')
     [void]$sb.AppendLine('<title>Windows Update Explainer report</title>')
     [void]$sb.AppendLine(@'
 <style>
-:root { color-scheme: light dark; }
-body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #f3f4f6; color: #1f2937; }
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #f3f4f6; color: #1f2937; line-height: 1.5; padding-bottom: 64px; }
 .wrap { max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
+.skip { position: absolute; left: -9999px; top: 0; background: #0f3d6e; color: #fff; padding: 8px 14px; z-index: 10; border-radius: 0 0 8px 0; font-size: 14px; }
+.skip:focus { left: 0; }
 header { background: #0f3d6e; color: #fff; padding: 20px 24px; border-radius: 12px; }
 header h1 { margin: 0 0 6px; font-size: 22px; }
-header p { margin: 2px 0; font-size: 13px; opacity: 0.92; }
+header p { margin: 2px 0; font-size: 13px; opacity: 0.95; }
 .notice { background: #fff7ed; border: 1px solid #fdba74; color: #7c2d12; border-radius: 10px; padding: 12px 16px; margin: 16px 0; font-size: 14px; }
 .update-card { background: #ecfdf5; border: 1px solid #6ee7b7; color: #064e3b; border-radius: 10px; padding: 14px 18px; margin: 16px 0; }
 .update-card h2 { margin: 0 0 6px; font-size: 17px; }
@@ -239,32 +595,49 @@ header p { margin: 2px 0; font-size: 13px; opacity: 0.92; }
 .update-card a.btn { background: #047857; }
 section { margin-top: 26px; }
 h2.sec { font-size: 18px; border-bottom: 2px solid #0f3d6e; padding-bottom: 6px; }
+.toc { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 16px; margin: 12px 0; font-size: 14px; }
+.toc p { margin: 0; }
+.toc ul { margin: 6px 0 0; padding-left: 18px; columns: 2; }
+.kbgroup { margin-top: 18px; }
+.kbgroup > h3 { font-size: 16px; margin: 18px 0 6px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
+.count { font-size: 12px; color: #4b5563; font-weight: normal; }
+.chips { list-style: none; padding: 0; margin: 6px 0 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+.chips li { margin: 0; padding: 0; }
+.chips a { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; border-radius: 999px; padding: 3px 10px; font-size: 12px; text-decoration: none; display: inline-block; }
+.chips a:hover { background: #e0e7ff; }
 .kb { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 18px; margin: 14px 0; }
-.kb h2 { margin: 0 0 4px; font-size: 17px; }
-.kbmeta { font-size: 12px; color: #6b7280; font-weight: normal; }
+.kb h4 { margin: 0 0 4px; font-size: 16px; }
+.kbmeta { font-size: 12px; color: #4b5563; font-weight: normal; }
 .newbadge { background: #2563eb; color: #fff; font-size: 11px; border-radius: 999px; padding: 2px 8px; margin-left: 8px; vertical-align: middle; }
 .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 14px; margin: 10px 0; background: #fbfbfd; }
 .card.stub { background: #fffbeb; border-style: dashed; }
 .card-head { display: flex; align-items: center; gap: 10px; }
-.card-head h3 { margin: 0; font-size: 15px; }
+.card-head h3, .card-head h5 { margin: 0; font-size: 15px; }
 .cat { background: #e0e7ff; color: #3730a3; font-size: 11px; border-radius: 999px; padding: 2px 8px; text-transform: uppercase; letter-spacing: 0.04em; }
 .card p { font-size: 14px; line-height: 1.45; margin: 8px 0; }
 .badge { display: inline-block; background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; font-size: 12px; border-radius: 999px; padding: 2px 10px; margin-bottom: 6px; }
 .card-links { margin-top: 6px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-.btn { background: #0f3d6e; color: #fff; text-decoration: none; font-size: 13px; border-radius: 8px; padding: 6px 12px; display: inline-block; }
+.btn { background: #0f3d6e; color: #fff; text-decoration: none; font-size: 13px; border-radius: 8px; padding: 6px 12px; display: inline-block; transition: background 0.15s ease; }
 .btn:hover { background: #155a9e; }
-.srclink { font-size: 13px; color: #2563eb; }
+.srclink { font-size: 13px; color: #1d4ed8; }
 .issue { border-left: 4px solid #f59e0b; background: #fffbeb; border-radius: 6px; padding: 10px 14px; margin: 10px 0; font-size: 14px; }
 .issue p { margin: 6px 0; }
 .issue-resolved { border-left-color: #10b981; background: #ecfdf5; }
 .issue-mitigated { border-left-color: #f59e0b; }
 .issue-open { border-left-color: #ef4444; background: #fef2f2; }
-.status { font-size: 11px; text-transform: uppercase; color: #6b7280; }
-footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px solid #e5e7eb; padding-top: 12px; }
+.status { font-size: 11px; text-transform: uppercase; color: #4b5563; }
+a:focus-visible, .btn:focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; border-radius: 4px; }
+footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px solid #e5e7eb; padding-top: 12px; }
+#ackbar { position: fixed; left: 0; right: 0; bottom: 0; background: #0f3d6e; color: #fff; padding: 10px 18px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 14px; box-shadow: 0 -2px 8px rgba(0,0,0,0.25); z-index: 20; }
+#ackbar .btn { background: #fff; color: #0f3d6e; flex-shrink: 0; }
+#ackbar .btn:hover { background: #e5e7eb; }
+#ackstatus { font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 '@)
     [void]$sb.AppendLine('</head>')
     [void]$sb.AppendLine('<body>')
+    [void]$sb.AppendLine('<a class="skip" href="#main">Skip to main content</a>')
     [void]$sb.AppendLine('<div class="wrap">')
     [void]$sb.AppendLine('<header>')
     [void]$sb.AppendLine(('<h1>Windows Update Explainer <span style="font-size:13px;font-weight:normal">v{0}</span></h1>') -f $AppVersion)
@@ -272,13 +645,13 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
     $osLine = "Windows 11, version " + $OsInfo.DisplayVersion + " - Build " + $OsInfo.FullBuild
     if ($OsInfo.Edition) { $osLine = $osLine + " (" + $OsInfo.Edition + ")" }
     [void]$sb.AppendLine(('<p>{0}</p>') -f (Esc $osLine))
-    if ($DbSource -eq "bundled") {
-        [void]$sb.AppendLine('<p>Feature database: bundled copy (fully offline)</p>')
+    if ($DbSource -eq "bundled" -or $DbSource -eq "embedded") {
+        [void]$sb.AppendLine(('<p>Feature database: bundled copy (' + $DbSource + ', fully offline)</p>'))
     } else {
         [void]$sb.AppendLine(('<p>Feature database: refreshed copy (' + $DbSource + ')</p>'))
     }
     if ($Db -and $Db.PSObject.Properties["meta"] -and $Db.meta) {
-        $updatedAt = [string](Get-CardProperty $Db.meta "updatedAt")
+        $updatedAt = ConvertTo-IsoStamp (Get-CardProperty $Db.meta "updatedAt")
         if ($updatedAt -ne "") {
             $updatedDisplay = $updatedAt
             if ($updatedAt -match '^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z$') {
@@ -287,8 +660,16 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
             [void]$sb.AppendLine(('<p>Feature DB last updated: ' + (Esc $updatedDisplay) + '</p>'))
         }
     }
+    $latest = Get-LatestDbUpdate -Db $Db -MajorBuild $OsInfo.Build
+    if ($latest) {
+        $latestLabel = ConvertTo-MonthLabel -Key $latest.Date
+        $status = "this PC is behind the latest known update"
+        if ($OsInfo.UBR -ge $latest.Ubr) { $status = "this PC is up to date with the latest known update" }
+        [void]$sb.AppendLine(('<p>Latest known update: ' + (Esc $latest.Kb) + ' (' + (Esc $latestLabel) + ', build ' + (Esc $latest.Build) + ') - ' + (Esc $status) + '.</p>'))
+    }
     [void]$sb.AppendLine('<p>This report was generated entirely on this PC. No data was sent anywhere and no AI service was used.</p>')
     [void]$sb.AppendLine('</header>')
+    [void]$sb.AppendLine('<main id="main">')
 
     if (-not $OsInfo.IsWindows11) {
         [void]$sb.AppendLine(('<div class="notice"><strong>Heads up:</strong> this tool targets the Windows 11 stable channel only. Detected build ' + (Esc $OsInfo.FullBuild) + '. The report below is still generated, but content is curated for Windows 11.</div>'))
@@ -297,21 +678,21 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
     }
 
     if ($Db -and $Db.PSObject.Properties["meta"] -and $Db.meta) {
-        $latest = [string](Get-CardProperty $Db.meta "latestAppVersion")
+        $latestApp = [string](Get-CardProperty $Db.meta "latestAppVersion")
         $dl = [string](Get-CardProperty $Db.meta "downloadUrl")
         $cl = [string](Get-CardProperty $Db.meta "changelog")
         $showUpdate = $false
         try {
-            if ($latest -ne "" -and ([version]$latest -gt [version]$AppVersion)) { $showUpdate = $true }
+            if ($latestApp -ne "" -and ([version]$latestApp -gt [version]$AppVersion)) { $showUpdate = $true }
         } catch {
             Write-Log -Message "Could not compare app versions" -Level "WARN"
         }
         if ($showUpdate) {
             [void]$sb.AppendLine('<div class="update-card">')
-            [void]$sb.AppendLine(('<h2>New version available: v{0}</h2>') -f (Esc $latest))
+            [void]$sb.AppendLine(('<h2>New version available: v{0}</h2>') -f (Esc $latestApp))
             if ($cl -ne "") { [void]$sb.AppendLine(('<p>Changelog: {0}</p>') -f (Esc $cl)) }
-            if ($dl -ne "") {
-                [void]$sb.AppendLine(('<p><a class="btn" href="{0}" target="_blank" rel="noopener">Download v{1}</a></p>') -f (Esc $dl), (Esc $latest))
+            if ((Test-SafeUri -Uri $dl)) {
+                [void]$sb.AppendLine((('<p><a class="btn" href="{0}" target="_blank" rel="noopener noreferrer">Download v{1}</a></p>') -f (Esc $dl), (Esc $latestApp)))
             } else {
                 [void]$sb.AppendLine('<p>Download it from the project repository releases page.</p>')
             }
@@ -320,11 +701,13 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
     }
 
     if ($null -eq $State) {
-        [void]$sb.AppendLine('<div class="notice">First run on this PC: all recent updates are listed below.</div>')
-    } elseif ($NewKbIds.Count -gt 0) {
-        [void]$sb.AppendLine(('<div class="notice"><strong>New since last run:</strong> ' + (Esc ($NewKbIds -join ", "))) + '</div>')
+        [void]$sb.AppendLine('<div class="notice">First run on this PC: all recent updates are listed below, grouped by month.</div>')
+    } elseif ($PendingKbIds.Count -gt 0) {
+        $modeNote = "via the button at the bottom"
+        if ($ackModeSafe -eq "auto") { $modeNote = "automatically after " + $ackSecsSafe + " seconds or via the button at the bottom" }
+        [void]$sb.AppendLine(('<div class="notice"><strong>Waiting for your review:</strong> ' + (Esc ($PendingKbIds -join ", "))) + ' - grouped by month below. This page is marked as read ' + $modeNote + '.</div>')
     } else {
-        [void]$sb.AppendLine('<div class="notice">No new updates since the last run.</div>')
+        [void]$sb.AppendLine('<div class="notice">No unacknowledged updates. Nothing new to review.</div>')
     }
 
     if ($Db.PSObject.Properties["versions"] -and $Db.versions -and $OsInfo.DisplayVersion -ne "") {
@@ -333,25 +716,24 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
             $ver = $vProp.Value
             $vName = [string](Get-CardProperty $ver "name")
             $vNotes = [string](Get-CardProperty $ver "notes")
+            [void]$sb.AppendLine('<section aria-labelledby="version-h">')
             if ($OsInfo.DisplayVersion -match '^\d{2}H2$') {
-                [void]$sb.AppendLine('<section>')
-                [void]$sb.AppendLine(('<h2 class="sec">{0} - what became available</h2>') -f (Esc $vName))
+                [void]$sb.AppendLine(('<h2 class="sec" id="version-h">{0} - what became available</h2>') -f (Esc $vName))
                 [void]$sb.AppendLine(('<p>{0}</p>') -f (Esc $vNotes))
                 [void]$sb.AppendLine('<p><em>Annual releases like this one arrive as a small enablement package: the list below shows what was switched on, not a build-by-build diff.</em></p>')
             } else {
-                [void]$sb.AppendLine('<section>')
-                [void]$sb.AppendLine(('<h2 class="sec">{0}</h2>') -f (Esc $vName))
+                [void]$sb.AppendLine(('<h2 class="sec" id="version-h">{0}</h2>') -f (Esc $vName))
                 [void]$sb.AppendLine(('<p>{0}</p>') -f (Esc $vNotes))
             }
             foreach ($card in (ConvertTo-SafeArray (Get-CardProperty $ver "cards"))) {
-                if ($card) { Render-CardHtml -Card $card -Sb $sb }
+                if ($card) { Render-CardHtml -Card $card -Sb $sb -Heading "h3" }
             }
             [void]$sb.AppendLine('</section>')
         }
     }
 
-    [void]$sb.AppendLine('<section>')
-    [void]$sb.AppendLine('<h2 class="sec">Known issues on this PC</h2>')
+    [void]$sb.AppendLine('<section aria-labelledby="issues-h">')
+    [void]$sb.AppendLine('<h2 class="sec" id="issues-h">Known issues on this PC</h2>')
     $anyIssue = $false
     foreach ($kb in $KbList) {
         if ($Db.PSObject.Properties["updates"] -and $Db.updates) {
@@ -371,49 +753,112 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
     }
     [void]$sb.AppendLine('</section>')
 
-    [void]$sb.AppendLine('<section>')
-    [void]$sb.AppendLine('<h2 class="sec">Installed updates</h2>')
-    $count = 0
-    foreach ($kb in $KbList) {
-        if ($count -ge $MaxKbsInReport) { break }
-        $count++
-        $isNew = ($NewKbIds -contains $kb.Id)
-        [void]$sb.AppendLine('<div class="kb">')
-        $kbTitle = $kb.Id
-        if ($kb.InstalledOn -ne "") { $kbTitle = $kbTitle + " (" + $kb.InstalledOn + ")" }
-        [void]$sb.AppendLine(('<h2>{0}') -f (Esc $kbTitle))
-        if ($isNew) { [void]$sb.AppendLine('<span class="newbadge">NEW</span>') }
-        [void]$sb.AppendLine('</h2>')
-        $rendered = $false
-        if ($Db.PSObject.Properties["updates"] -and $Db.updates) {
-            $uProp = $Db.updates.PSObject.Properties[$kb.Id]
-            if ($uProp) {
-                $upd = $uProp.Value
-                $meta = ""
-                $b = [string](Get-CardProperty $upd "build")
-                $d = [string](Get-CardProperty $upd "date")
-                $parts = @()
-                if ($d -ne "") { $parts += $d }
-                if ($b -ne "") { $parts += $b }
-                $meta = $parts -join " - "
-                if ($meta -ne "") { [void]$sb.AppendLine(('<div class="kbmeta">{0}</div>') -f (Esc $meta)) }
-                foreach ($card in (ConvertTo-SafeArray (Get-CardProperty $upd "cards"))) {
-                    if ($card) { Render-CardHtml -Card $card -Sb $sb; $rendered = $true }
-                }
-            }
+    [void]$sb.AppendLine('<section aria-labelledby="installed-h">')
+    [void]$sb.AppendLine('<h2 class="sec" id="installed-h">Installed updates</h2>')
+    $groups = Get-KbGroups -KbList $KbList -Db $Db
+    if ($groups.Count -gt 0) {
+        [void]$sb.AppendLine('<nav class="toc" aria-label="Jump to a month"><p><strong>Jump to a month:</strong></p>')
+        [void]$sb.AppendLine('<ul>')
+        foreach ($g in $groups) {
+            [void]$sb.AppendLine(('<li><a href="#group-' + $g.Key + '">' + (Esc $g.Label) + '</a></li>'))
         }
-        if (-not $rendered) {
-            Render-StubCardHtml -KbId $kb.Id -Sb $sb
+        [void]$sb.AppendLine('</ul>')
+        [void]$sb.AppendLine('</nav>')
+    }
+    $count = 0
+    foreach ($g in $groups) {
+        $visible = @()
+        foreach ($kb in $g.Kbs) {
+            if ($count -lt $MaxKbsInReport) { $visible += $kb; $count++ }
+        }
+        if ($visible.Count -eq 0) { break }
+        $plural = "s"
+        if ($g.Kbs.Count -eq 1) { $plural = "" }
+        [void]$sb.AppendLine(('<div class="kbgroup" id="group-' + $g.Key + '" aria-labelledby="group-' + $g.Key + '-h">'))
+        [void]$sb.AppendLine(('<h3 id="group-' + $g.Key + '-h">' + (Esc $g.Label) + ' <span class="count">(' + $g.Kbs.Count + ' update' + $plural + ')</span></h3>'))
+        [void]$sb.AppendLine('<ul class="chips">')
+        foreach ($kb in $visible) {
+            $isNew = ($PendingKbIds -contains $kb.Id)
+            [void]$Sb.AppendLine('<li>')
+            [void]$Sb.AppendLine(('<a href="#kb-' + $kb.Id + '">' + (Esc $kb.Id)))
+            if ($isNew) { [void]$Sb.AppendLine('<span class="newbadge">NEW</span>') }
+            [void]$Sb.AppendLine('</a>')
+            [void]$Sb.AppendLine('</li>')
+        }
+        [void]$sb.AppendLine('</ul>')
+        foreach ($kb in $visible) {
+            $isNew = ($PendingKbIds -contains $kb.Id)
+            Render-KbHtml -Kb $kb -IsNew $isNew -Db $Db -Sb $sb
         }
         [void]$sb.AppendLine('</div>')
     }
     if ($KbList.Count -gt $MaxKbsInReport) {
         [void]$sb.AppendLine(('<p class="kbmeta">Showing the ' + $MaxKbsInReport + ' most recent of ' + $KbList.Count + ' installed updates.</p>'))
     }
+    if ($KbList.Count -eq 0) {
+        [void]$sb.AppendLine('<p>No KB updates were detected on this PC.</p>')
+    }
     [void]$sb.AppendLine('</section>')
 
+    $safePending = @($PendingKbIds | Where-Object { $_ -match '^KB\d+$' })
+    if ($safePending.Count -gt 0) {
+        $reportId = New-ReportId -Input (($safePending -join ",") + "|" + $OsInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+        $ackKbs = (@($safePending | Select-Object -First $MaxKbsInReport)) -join ","
+        $ackUrl = "wue-ack://ack/" + $reportId + "?kbs=" + $ackKbs
+        $ackText = "Review the updates above. Click the button when you have read this report to mark it as read."
+        if ($ackModeSafe -eq "auto") {
+            $ackText = "Review the updates above. This page is marked as read automatically after " + $ackSecsSafe + " seconds, or click the button."
+        }
+        [void]$sb.AppendLine('<div id="ackbar" role="region" aria-label="Mark this report as read">')
+        [void]$sb.AppendLine(('<span id="acktext">' + (Esc $ackText) + '</span>'))
+        [void]$sb.AppendLine(('<a id="ackbtn" class="btn" href="' + $ackUrl + '">I''ve read this - mark as read</a>'))
+        [void]$sb.AppendLine('<span id="ackstatus" aria-live="polite"></span>')
+        [void]$sb.AppendLine(('<span class="cfg">Future reports: <select id="cfgmode" aria-label="Acknowledgment mode for future reports"><option value="auto">automatic</option><option value="manual">manual</option></select> after <input id="cfgsecs" type="number" min="3" max="3600" aria-label="Seconds before automatic acknowledgment" value="' + $ackSecsSafe + '"> s</span>'))
+        [void]$sb.AppendLine('</div>')
+        [void]$sb.AppendLine('<script>')
+        [void]$sb.AppendLine('(function(){')
+        [void]$sb.AppendLine(("  var url = '" + $ackUrl + "';"))
+        [void]$sb.AppendLine(("  var mode = '" + $ackModeSafe + "';"))
+        [void]$sb.AppendLine(("  var secs0 = " + $ackSecsSafe + ";"))
+        [void]$sb.AppendLine('  var secs = secs0, done = false;')
+        [void]$sb.AppendLine("  var txt = document.getElementById('acktext');")
+        [void]$sb.AppendLine("  var btn = document.getElementById('ackbtn');")
+        [void]$sb.AppendLine("  var st = document.getElementById('ackstatus');")
+        [void]$sb.AppendLine("  var sel = document.getElementById('cfgmode');")
+        [void]$sb.AppendLine("  var num = document.getElementById('cfgsecs');")
+        [void]$sb.AppendLine('  sel.value = mode;')
+        [void]$sb.AppendLine('  num.value = secs0;')
+        [void]$sb.AppendLine('  function sendCfg(){')
+        [void]$sb.AppendLine("    var u = 'wue-ack://config?mode=' + sel.value + '&secs=' + num.value;")
+        [void]$sb.AppendLine("    st.textContent = 'Saved: future reports will use this mode.';")
+        [void]$sb.AppendLine('    try { window.location.href = u; } catch (e) {}')
+        [void]$sb.AppendLine('  }')
+        [void]$sb.AppendLine("  sel.addEventListener('change', sendCfg);")
+        [void]$sb.AppendLine("  num.addEventListener('change', sendCfg);")
+        [void]$sb.AppendLine('  function ack(){')
+        [void]$sb.AppendLine('    if (done) { return; }')
+        [void]$sb.AppendLine('    done = true;')
+        [void]$sb.AppendLine("    st.textContent = 'Marked as read. You can close this page.';")
+        [void]$sb.AppendLine("    txt.textContent = 'This report has been marked as read.';")
+        [void]$sb.AppendLine("    btn.removeAttribute('href');")
+        [void]$sb.AppendLine("    try { window.location.href = url; } catch (e) {}")
+        [void]$sb.AppendLine('    setTimeout(function(){ try { window.close(); } catch (e) {} }, 1000);')
+        [void]$sb.AppendLine('  }')
+        [void]$sb.AppendLine("  btn.addEventListener('click', function(ev){ ev.preventDefault(); ack(); });")
+        [void]$sb.AppendLine("  if (mode === 'auto') {")
+        [void]$sb.AppendLine('    var t = setInterval(function(){')
+        [void]$sb.AppendLine('      secs = secs - 1;')
+        [void]$sb.AppendLine('      if (secs <= 0) { clearInterval(t); ack(); return; }')
+        [void]$sb.AppendLine("      txt.textContent = 'Review the updates above. Marked as read automatically in ' + secs + 's, or click the button.';")
+        [void]$sb.AppendLine('    }, 1000);')
+        [void]$sb.AppendLine('  }')
+        [void]$sb.AppendLine('})();')
+        [void]$sb.AppendLine('</script>')
+    }
+    [void]$sb.AppendLine('</main>')
+
     [void]$sb.AppendLine('<footer>')
-    [void]$sb.AppendLine(('<p>Generated by Windows Update Explainer v{0} on {1}. Fully self-contained file: it works offline and contains no trackers. Log: explainer.log in the app folder.</p>') -f $AppVersion, (Esc (Get-Date -Format "yyyy-MM-dd HH:mm:ss")))
+    [void]$sb.AppendLine((('<p>Generated by Windows Update Explainer v{0} on {1}. Fully self-contained file: it works offline and contains no trackers. Log: explainer.log in the app folder.</p>') -f $AppVersion, (Esc (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))))
     [void]$sb.AppendLine('</footer>')
     [void]$sb.AppendLine('</div>')
     [void]$sb.AppendLine('</body>')
@@ -421,43 +866,205 @@ footer { margin-top: 28px; font-size: 12px; color: #6b7280; border-top: 1px soli
     return $sb.ToString()
 }
 
+function Register-StartupTask {
+    param([string]$TaskName)
+    if (-not $ScriptPath -or $ScriptPath -eq "") { throw "Cannot determine the app path to schedule" }
+    $isExe = $ScriptPath.ToLowerInvariant().EndsWith(".exe")
+    if ($isExe) {
+        $action = New-ScheduledTaskAction -Execute $ScriptPath -Argument "-Boot"
+    } else {
+        $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $ScriptPath + '" -Boot'
+        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg
+    }
+    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+}
+
+function Register-AckProtocol {
+    $root = "HKCU:\Software\Classes\wue-ack"
+    New-Item -Path $root -Force | Out-Null
+    Set-ItemProperty -Path $root -Name "(Default)" -Value "URL:Windows Update Explainer acknowledgement" -ErrorAction Stop
+    Set-ItemProperty -Path $root -Name "URL Protocol" -Value "" -ErrorAction Stop
+    $cmdKey = $root + "\shell\open\command"
+    New-Item -Path $cmdKey -Force | Out-Null
+    if ($ScriptPath.ToLowerInvariant().EndsWith(".exe")) {
+        $cmd = '"' + $ScriptPath + '" -Ack "%1"'
+    } else {
+        $cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $ScriptPath + '" -Ack "%1"'
+    }
+    Set-ItemProperty -Path $cmdKey -Name "(Default)" -Value $cmd -ErrorAction Stop
+}
+
+function Register-Integration {
+    param([string]$TaskName)
+    Register-StartupTask -TaskName $TaskName
+    Register-AckProtocol
+}
+
+$ScriptPath = $MyInvocation.MyCommand.Path
+if (-not $ScriptPath) { $ScriptPath = "" }
+if ($ScriptPath -ne "") {
+    $ScriptDir = Split-Path -Parent $ScriptPath
+} else {
+    $ScriptDir = (Get-Location).Path
+}
+$BundledDbPath = Join-Path $ScriptDir "features.json"
+$WorkDir = Get-WorkDir -PreferredDir $ScriptDir
+$RemoteDbCachePath = Join-Path $WorkDir "features.remote.json"
+$StatePath = Join-Path $WorkDir "state.json"
+$ConfigPath = Join-Path $WorkDir "config.json"
+$LogPath = Join-Path $WorkDir "explainer.log"
+$ReportPath = Join-Path $WorkDir "report.html"
+
+function Invoke-Ack {
+    param([string]$Payload)
+    $p = $Payload.Trim().Trim('"').Trim("'")
+    if ($p -match '^wue-ack://config(\?.*)?$') {
+        $cfgRes = ConvertFrom-ConfigPayload -Payload $p
+        if (-not $cfgRes.Ok) {
+            Write-Log -Message ("Rejected config payload: " + $cfgRes.Error) -Level "WARN"
+            return 1
+        }
+        $cfg = Read-Config
+        if ($cfgRes.Mode -ne "") { $cfg.ackMode = $cfgRes.Mode }
+        if ($cfgRes.Seconds -ge 0) { $cfg.ackSeconds = $cfgRes.Seconds }
+        Write-Config -Config $cfg
+        Write-Log -Message ("Ack configuration updated via report page: ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (saved to " + $ConfigPath + ")")
+        return 0
+    }
+    $ackResult = ConvertFrom-AckPayload -Payload $Payload
+    if (-not $ackResult.Ok) {
+        Write-Log -Message ("Rejected ack payload: " + $ackResult.Error) -Level "WARN"
+        return 1
+    }
+    $osInfoAck = Get-OsInfo
+    $kbListAck = Get-InstalledKbs
+    $stateAck = Read-State
+    $acked = @()
+    $startupReg = $false
+    $stamp = ""
+    $rid = ""
+    if ($stateAck) {
+        if ($null -ne (Get-CardProperty $stateAck "acknowledgedKbs")) {
+            $acked = ConvertTo-SafeArray (Get-CardProperty $stateAck "acknowledgedKbs")
+        } elseif ($stateAck.PSObject.Properties["kbs"]) {
+            $acked = ConvertTo-SafeArray (Get-CardProperty $stateAck "kbs")
+        }
+        $startupReg = [bool](Get-CardProperty $stateAck "startupTaskRegistered")
+        $stamp = [string](Get-CardProperty $stateAck "remoteDbStamp")
+        $rid = [string](Get-CardProperty $stateAck "lastReportId")
+    }
+    $shows = Get-PendingShows -State $stateAck
+    $installedIds = @($kbListAck | ForEach-Object { $_.Id })
+    $newlyAcked = @()
+    foreach ($kb in $ackResult.Kbs) {
+        if ($installedIds -contains $kb -and $acked -notcontains $kb) {
+            $acked += $kb
+            $newlyAcked += $kb
+        }
+    }
+    $pruned = Get-PrunedStateFields -Acknowledged $acked -PendingShows $shows -InstalledIds $installedIds
+    Write-State -OsInfo $osInfoAck -AcknowledgedKbs $pruned.AcknowledgedKbs -PendingShows $pruned.PendingShows -RemoteDbStamp $stamp -LastReportId $rid -StartupRegistered $startupReg
+    Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }))
+    return 0
+}
+
 try {
-    Write-Log -Message ("Windows Update Explainer v" + $AppVersion + " starting (Force=" + $Force + ", Quiet=" + $Quiet + ", RefreshDb=" + $RefreshDb + ")")
+    Limit-LogSize
+    Write-Log -Message ("Windows Update Explainer v" + $AppVersion + " starting (Force=" + $Force + ", Quiet=" + $Quiet + ", RefreshDb=" + $RefreshDb + ", Boot=" + $Boot + ", RegisterStartup=" + $RegisterStartup + ", Ack=" + ($Ack -ne "") + ")")
+    if ($Ack -ne "") {
+        exit (Invoke-Ack -Payload $Ack)
+    }
+    $cfg = Read-Config
+    if (-not (Test-Path $ConfigPath)) {
+        try { Write-Config -Config $cfg } catch { Write-Log -Message ("Could not write default config: " + $_.Exception.Message) -Level "WARN" }
+    }
+    if ($AckMode -ne "" -or $AckSeconds -ne 0) {
+        if ($AckMode -ne "" -and $AckMode -notin @("auto", "manual")) {
+            Write-Log -Message ("Invalid -AckMode '" + $AckMode + "' (use auto or manual)") -Level "ERROR"
+            exit 1
+        }
+        if ($AckSeconds -ne 0 -and ($AckSeconds -lt 3 -or $AckSeconds -gt 3600)) {
+            Write-Log -Message ("Invalid -AckSeconds " + $AckSeconds + " (use 3-3600)") -Level "ERROR"
+            exit 1
+        }
+        if ($AckMode -ne "") { $cfg.ackMode = $AckMode }
+        if ($AckSeconds -ne 0) { $cfg.ackSeconds = $AckSeconds }
+        Write-Config -Config $cfg
+        Write-Log -Message ("Ack configuration saved to " + $ConfigPath + ": ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (default is auto/10)")
+        exit 0
+    }
+    $startupRegistered = $false
+    if ($RegisterStartup) {
+        try {
+            Register-Integration -TaskName $StartupTaskName
+            $startupRegistered = $true
+            Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot) + wue-ack:// protocol handler")
+        } catch {
+            Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
+        }
+    }
     $osInfo = Get-OsInfo
     Write-Log -Message ("OS: version " + $osInfo.DisplayVersion + ", build " + $osInfo.FullBuild + ", edition " + $osInfo.Edition + ", Windows11=" + $osInfo.IsWindows11 + ", Insider=" + $osInfo.IsInsider)
     $kbList = Get-InstalledKbs
     Write-Log -Message ("Detected " + $kbList.Count + " KB updates via Get-HotFix")
     $state = Read-State
-    $prevKbIds = @()
-    if ($state) { $prevKbIds = ConvertTo-SafeArray (Get-CardProperty $state "kbs") }
-    $newKbIds = @()
-    foreach ($kb in $kbList) {
-        if ($prevKbIds -notcontains $kb.Id) { $newKbIds += $kb.Id }
-    }
-    $osChanged = $false
+    if ($state) { $startupRegistered = [bool](Get-CardProperty $state "startupTaskRegistered") }
+    $acknowledged = @()
     if ($state) {
-        $prevBuild = [string](Get-CardProperty $state "fullBuild")
-        $prevDisplay = [string](Get-CardProperty $state "displayVersion")
-        if ($prevBuild -ne $osInfo.FullBuild -or $prevDisplay -ne $osInfo.DisplayVersion) { $osChanged = $true }
+        if ($null -ne (Get-CardProperty $state "acknowledgedKbs")) {
+            $acknowledged = ConvertTo-SafeArray (Get-CardProperty $state "acknowledgedKbs")
+        } elseif ($state.PSObject.Properties["kbs"]) {
+            $acknowledged = ConvertTo-SafeArray (Get-CardProperty $state "kbs")
+        }
     }
-    $hasChanges = ($null -eq $state) -or $Force -or ($newKbIds.Count -gt 0) -or $osChanged
-    if (-not $hasChanges) {
-        Write-Log -Message "No changes since last run; nothing to regenerate (use -Force to rebuild anyway)"
-        exit 0
+    $pendingShows = Get-PendingShows -State $state
+    $cachedStamp = ""
+    if ($state) { $cachedStamp = [string](Get-CardProperty $state "remoteDbStamp") }
+    $lastReportId = ""
+    if ($state) { $lastReportId = [string](Get-CardProperty $state "lastReportId") }
+    $installedIds = @($kbList | ForEach-Object { $_.Id })
+    $pendingKbIds = @()
+    foreach ($kb in $kbList) {
+        if ($acknowledged -notcontains $kb.Id) { $pendingKbIds += $kb.Id }
     }
-    $dbResult = Get-FeatureDb
+    $dbResult = Get-FeatureDb -CachedStamp $cachedStamp
     $db = $dbResult.Db
     Write-Log -Message ("Feature DB loaded from: " + $dbResult.Source)
-    $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -NewKbIds $newKbIds -Db $db -DbSource $dbResult.Source -State $state
-    Set-Content -Path $ReportPath -Value $reportHtml -Encoding UTF8
-    Write-Log -Message ("Report written: " + $ReportPath + " (" + $newKbIds.Count + " new KB(s) since last run)")
-    $newState = [pscustomobject]@{
-        lastRun = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-        displayVersion = $osInfo.DisplayVersion
-        fullBuild = $osInfo.FullBuild
-        kbs = @($kbList | ForEach-Object { $_.Id })
+    $shouldShow = $Force -or ($null -eq $state) -or ($pendingKbIds.Count -gt 0)
+    if (-not $shouldShow) {
+        $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -PendingShows $pendingShows -InstalledIds $installedIds
+        Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -PendingShows $pruned.PendingShows -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $lastReportId -StartupRegistered $startupRegistered
+        Write-Log -Message "All installed updates are acknowledged; the report is not shown again (use -Force to rebuild anyway)"
+        exit 0
     }
-    Set-Content -Path $StatePath -Value ($newState | ConvertTo-Json -Depth 8) -Encoding UTF8
+    foreach ($kb in $pendingKbIds) {
+        $n = 0
+        if ($pendingShows.ContainsKey($kb)) { $n = [int]$pendingShows[$kb] }
+        $n++
+        $pendingShows[$kb] = $n
+        if ($n -ge 3) {
+            $acknowledged += $kb
+            Write-Log -Message ("Auto-acknowledged " + $kb + " after " + $n + " presentations without an explicit ack") -Level "WARN"
+        }
+    }
+    $pendingKbIds = @($pendingKbIds | Where-Object { $acknowledged -notcontains $_ })
+    $reportId = New-ReportId -Input (($pendingKbIds -join ",") + "|" + $osInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+    $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingKbIds -Db $db -DbSource $dbResult.Source -State $state -AckMode $cfg.ackMode -AckSeconds $cfg.ackSeconds
+    Set-Content -Path $ReportPath -Value $reportHtml -Encoding UTF8
+    Write-Log -Message ("Report written: " + $ReportPath + " (" + $pendingKbIds.Count + " update(s) waiting for review, report id " + $reportId + ")")
+    if (-not $Boot -and -not $startupRegistered) {
+        try {
+            Register-Integration -TaskName $StartupTaskName
+            $startupRegistered = $true
+            Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot) + wue-ack:// protocol handler; run once with -RegisterStartup to force re-registration")
+        } catch {
+            Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
+        }
+    }
+    $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -PendingShows $pendingShows -InstalledIds $installedIds
+    Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -PendingShows $pruned.PendingShows -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $reportId -StartupRegistered $startupRegistered
     if (-not $Quiet) {
         try { Invoke-Item -Path $ReportPath } catch { try { Start-Process -FilePath $ReportPath } catch { Write-Log -Message "Could not open report automatically; open report.html manually" -Level "WARN" } }
     }
@@ -467,7 +1074,7 @@ try {
     $msg = "Unexpected failure: " + $_.Exception.Message
     Write-Log -Message $msg -Level "ERROR"
     Show-ErrorPopup -Message $msg
-    if (-not $Quiet) {
+    if (-not $Quiet -and -not $Boot) {
         try {
             if ($Host.Name -eq "ConsoleHost") { Read-Host "Press Enter to close this window" }
         } catch { }
