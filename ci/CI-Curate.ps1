@@ -219,7 +219,15 @@ foreach ($kb in $newKbs) {
         $curated += $kb
         $changed = $true
     } catch {
-        Write-Warning ("Skipping " + $kb + " (will retry next run): " + $_.Exception.Message)
+        $errMsg = $_.Exception.Message
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $errMsg = $errMsg + " | " + $_.ErrorDetails.Message }
+        $hint = ""
+        if ($errMsg -match 'insufficient_quota|billing|credit|exceeded your current quota|429') {
+            $hint = " [hint: the LLM account has no credits or hit a rate limit - add billing at the provider, or switch provider via the LLM_API_KEY secret and the LLM_BASE_URL/LLM_MODEL variables; see README 'GitHub setup' step 1]"
+        } elseif ($errMsg -match '401|403|invalid_api_key|incorrect api key|authentication') {
+            $hint = " [hint: authentication failed - check that the LLM_API_KEY secret holds a valid key for the configured LLM_BASE_URL]"
+        }
+        Write-Warning ("Skipping " + $kb + " (will retry next run): " + $errMsg + $hint)
     }
 }
 
