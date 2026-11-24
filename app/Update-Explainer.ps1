@@ -10,7 +10,7 @@ param(
     [switch]$Uninstall
 )
 
-$AppVersion = "2.1.0"
+$AppVersion = "2.2.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
@@ -20,12 +20,16 @@ $EmbeddedDbBase64 = ""
 
 $MonthNames = @("", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
 
+$WarningPreference = "SilentlyContinue"
+$InformationPreference = "SilentlyContinue"
+$VerbosePreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
+
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $clean = ($Message -replace "[\x00-\x1f\x7f]", " ")
     $line = "{0} [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $clean
     try { Add-Content -Path $LogPath -Value $line -Encoding UTF8 } catch { }
-    Write-Host $line
 }
 
 function Write-FileAtomic {
@@ -42,7 +46,18 @@ function Show-ErrorPopup {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [void][System.Windows.Forms.MessageBox]::Show($Message, "Windows Update Explainer - error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     } catch {
-        Write-Host "Could not show error popup: $Message"
+        Write-Log -Message ("Could not show error popup: " + $Message) -Level "WARN"
+    }
+}
+
+function Show-InfoPopup {
+    param([string]$Message)
+    if ($Quiet -or $Boot) { return }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [void][System.Windows.Forms.MessageBox]::Show($Message, "Windows Update Explainer", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    } catch {
+        Write-Log -Message ("Could not show info popup (System.Windows.Forms unavailable): " + $Message) -Level "WARN"
     }
 }
 
@@ -228,7 +243,7 @@ function Read-State {
 }
 
 function Write-State {
-    param($OsInfo, $AcknowledgedKbs, [string]$RemoteDbStamp, [string]$LastReportId, [bool]$StartupRegistered)
+    param($OsInfo, $AcknowledgedKbs, [string]$RemoteDbStamp, [string]$LastReportId, [bool]$StartupRegistered, $RecentReportIds = @())
     $newState = [pscustomobject]@{
         lastRun = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
         displayVersion = $OsInfo.DisplayVersion
@@ -236,6 +251,7 @@ function Write-State {
         acknowledgedKbs = @($AcknowledgedKbs)
         remoteDbStamp = $RemoteDbStamp
         lastReportId = $LastReportId
+        recentReportIds = @($RecentReportIds)
         startupTaskRegistered = $StartupRegistered
     }
     Write-FileAtomic -Path $StatePath -Value ($newState | ConvertTo-Json -Depth 8)
@@ -638,8 +654,9 @@ $AckScript = @'
     done = true;
     warnOnClose = false;
     st.textContent = 'Marked as read. You can close this page.';
-    if (txt) { txt.textContent = 'This report has been marked as read.'; }
-    if (btn) { btn.removeAttribute('href'); }
+    if (txt) { txt.textContent = 'Marked as read - thank you.'; }
+    if (btn) { btn.removeAttribute('href'); btn.textContent = 'Marked as read'; }
+    if (bar) { bar.className = bar.className + ' acked'; }
     try { window.location.href = url; } catch (e) {}
   }
   if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack(); }); }
@@ -755,6 +772,8 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
 #ackbar { position: fixed; left: 0; right: 0; bottom: 0; background: #0f3d6e; color: #fff; padding: 10px 18px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 14px; box-shadow: 0 -2px 8px rgba(0,0,0,0.25); z-index: 20; }
 #ackbar .btn { background: #fff; color: #0f3d6e; flex-shrink: 0; }
 #ackbar .btn:hover { background: #e5e7eb; }
+#ackbar.acked { background: #1a7f37; }
+#ackbar.acked .btn { display: none; }
 #ackstatus { font-weight: 600; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
@@ -1062,6 +1081,7 @@ function Invoke-Ack {
     $stateAck = Read-State
     $acked = @()
     $startupReg = $false
+    $recentAckIds = @()
     $stamp = ""
     $rid = ""
     if ($stateAck) {
@@ -1073,9 +1093,13 @@ function Invoke-Ack {
         $startupReg = [bool](Get-CardProperty $stateAck "startupTaskRegistered")
         $stamp = [string](Get-CardProperty $stateAck "remoteDbStamp")
         $rid = [string](Get-CardProperty $stateAck "lastReportId")
+        $recentAckIds = ConvertTo-SafeArray (Get-CardProperty $stateAck "recentReportIds")
     }
-    if ($rid -eq "" -or $rid -ne $ackResult.ReportId) {
-        Write-Log -Message ("Rejected ack payload: report id does not match the report currently shown on this PC") -Level "WARN"
+    $knownReportIds = @($recentAckIds)
+    if ($rid -ne "") { $knownReportIds += $rid }
+    $knownReportIds = @($knownReportIds | Where-Object { $_ -ne "" } | Select-Object -Unique)
+    if ($knownReportIds -notcontains $ackResult.ReportId) {
+        Write-Log -Message ("Rejected ack payload: report id is not one of the reports recently issued on this PC (known: " + ($knownReportIds -join ", ") + ")") -Level "WARN"
         return 1
     }
     $installedIds = @($kbListAck | ForEach-Object { $_.Id })
@@ -1087,7 +1111,7 @@ function Invoke-Ack {
         }
     }
     $pruned = Get-PrunedStateFields -Acknowledged $acked -InstalledIds $installedIds
-    Write-State -OsInfo $osInfoAck -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $stamp -LastReportId $rid -StartupRegistered $startupReg
+    Write-State -OsInfo $osInfoAck -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $stamp -LastReportId $rid -StartupRegistered $startupReg -RecentReportIds $recentAckIds
     Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }))
     return 0
 }
@@ -1121,11 +1145,13 @@ try {
         Write-Log -Message ("Ack configuration saved to " + $ConfigPath + ": ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (default is auto/30)")
         exit 0
     }
+    $newlyRegistered = $false
     $startupRegistered = $false
     if ($RegisterStartup) {
         try {
             Register-Integration -TaskName $StartupTaskName
             $startupRegistered = $true
+            $newlyRegistered = $true
             Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot) + wue-ack:// protocol handler")
         } catch {
             Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
@@ -1148,6 +1174,8 @@ try {
     if ($state) { $cachedStamp = [string](Get-CardProperty $state "remoteDbStamp") }
     $lastReportId = ""
     if ($state) { $lastReportId = [string](Get-CardProperty $state "lastReportId") }
+    $recentReportIds = @()
+    if ($state) { $recentReportIds = ConvertTo-SafeArray (Get-CardProperty $state "recentReportIds") }
     $installedIds = @($kbList | ForEach-Object { $_.Id })
     $pendingKbIds = @()
     foreach ($kb in $kbList) {
@@ -1159,11 +1187,13 @@ try {
     $shouldShow = $Force -or ($null -eq $state) -or ($pendingKbIds.Count -gt 0)
     if (-not $shouldShow) {
         $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -InstalledIds $installedIds
-        Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $lastReportId -StartupRegistered $startupRegistered
+        $recentReportIds = @($recentReportIds | Where-Object { $_ -ne "" })
+        Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $lastReportId -StartupRegistered $startupRegistered -RecentReportIds $recentReportIds
         Write-Log -Message "All installed updates are acknowledged; the report is not shown again (use -Force to rebuild anyway)"
         exit 0
     }
     $reportId = New-ReportId -Input (($pendingKbIds -join ",") + "|" + $osInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+    $recentReportIds = @(@($recentReportIds | Where-Object { $_ -ne "" }) + $reportId | Select-Object -Last 5)
     $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingKbIds -Db $db -DbSource $dbResult.Source -State $state -AckMode $cfg.ackMode -AckSeconds $cfg.ackSeconds -ReportId $reportId
     Set-Content -Path $ReportPath -Value $reportHtml -Encoding UTF8
     Write-Log -Message ("Report written: " + $ReportPath + " (" + $pendingKbIds.Count + " update(s) waiting for review, report id " + $reportId + ")")
@@ -1171,13 +1201,18 @@ try {
         try {
             Register-Integration -TaskName $StartupTaskName
             $startupRegistered = $true
+            $newlyRegistered = $true
             Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot) + wue-ack:// protocol handler; run once with -RegisterStartup to force re-registration")
         } catch {
             Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
         }
     }
     $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -InstalledIds $installedIds
-    Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $reportId -StartupRegistered $startupRegistered
+    Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $reportId -StartupRegistered $startupRegistered -RecentReportIds $recentReportIds
+
+    if ($newlyRegistered) {
+        Show-InfoPopup -Message ("Windows Update Explainer has been installed on this PC." + [Environment]::NewLine + [Environment]::NewLine + "It runs quietly at every logon and opens a report (like the one opening now) only when updates you have not acknowledged yet are installed. No action is needed." + [Environment]::NewLine + [Environment]::NewLine + "Uninstall anytime by running this app again with -Uninstall.")
+    }
     if (-not $Quiet) {
         try { Invoke-Item -Path $ReportPath } catch { try { Start-Process -FilePath $ReportPath } catch { Write-Log -Message "Could not open report automatically; open report.html manually" -Level "WARN" } }
     }
