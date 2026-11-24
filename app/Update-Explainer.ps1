@@ -152,20 +152,68 @@ function Get-OsInfo {
     }
 }
 
-function Get-InstalledKbs {
+function Get-UpdateHistoryKbs {
     $list = @()
     try {
-        $hotfixes = Get-HotFix -ErrorAction Stop | Where-Object { $_.HotFixID -match '^KB\d+$' }
-        $hotfixes = $hotfixes | Sort-Object -Property @{ Expression = { [int]($_.HotFixID -replace '^KB', '') } } -Descending
-        foreach ($h in $hotfixes) {
-            $installed = ""
-            if ($h.InstalledOn) { $installed = ([datetime]$h.InstalledOn).ToString("yyyy-MM-dd") }
-            $list += [pscustomobject]@{ Id = ([string]$h.HotFixID).ToUpperInvariant(); InstalledOn = $installed }
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $searcher = $session.CreateUpdateSearcher()
+        $total = $searcher.GetTotalHistoryCount()
+        if ($total -gt 1000) { $total = 1000 }
+        if ($total -gt 0) {
+            foreach ($e in @($searcher.QueryHistory(0, $total))) {
+                if ($null -eq $e) { continue }
+                if ($e.ResultCode -ne 2 -and $e.ResultCode -ne 3) { continue }
+                $kb = ""
+                $title = [string]$e.Title
+                if ($title -match '(KB\d{6,8})') { $kb = $Matches[1].ToUpperInvariant() }
+                if ($kb -eq "" -and ([string]$e.SupportUrl) -match '/kb/(\d{6,8})') { $kb = "KB" + $Matches[1] }
+                if ($kb -eq "") { continue }
+                $date = ""
+                try { if ($e.Date) { $date = ([datetime]$e.Date).ToString("yyyy-MM-dd") } } catch { }
+                $list += [pscustomobject]@{ Id = $kb; InstalledOn = $date }
+            }
         }
     } catch {
-        Write-Log -Message ("Get-HotFix failed: " + $_.Exception.Message) -Level "WARN"
+        Write-Log -Message ("Windows Update history unavailable (" + $_.Exception.Message + "); relying on Get-HotFix") -Level "WARN"
     }
     return $list
+}
+
+function Merge-KbLists {
+    param($HistoryList, $HotfixList)
+    $byId = [ordered]@{}
+    foreach ($kb in @($HistoryList)) {
+        if ($kb -and $kb.Id -match '^KB\d+$' -and -not $byId.Contains($kb.Id)) { $byId[$kb.Id] = $kb }
+    }
+    foreach ($kb in @($HotfixList)) {
+        if (-not ($kb -and $kb.Id -match '^KB\d+$')) { continue }
+        if ($byId.Contains($kb.Id)) {
+            $existing = $byId[$kb.Id]
+            if ($existing.InstalledOn -eq "" -and $kb.InstalledOn -ne "") {
+                $byId[$kb.Id] = [pscustomobject]@{ Id = $kb.Id; InstalledOn = $kb.InstalledOn }
+            }
+        } else {
+            $byId[$kb.Id] = $kb
+        }
+    }
+    return @($byId.Values | Sort-Object -Property @{ Expression = { [int]($_.Id -replace '^KB', '') } } -Descending)
+}
+
+function Get-InstalledKbs {
+    $history = Get-UpdateHistoryKbs
+    $hotfix = @()
+    try {
+        foreach ($h in @(Get-HotFix -ErrorAction Stop | Where-Object { $_.HotFixID -match '^KB\d+$' })) {
+            $installed = ""
+            if ($h.InstalledOn) { $installed = ([datetime]$h.InstalledOn).ToString("yyyy-MM-dd") }
+            $hotfix += [pscustomobject]@{ Id = ([string]$h.HotFixID).ToUpperInvariant(); InstalledOn = $installed }
+        }
+    } catch {
+        Write-Log -Message ("Get-HotFix unavailable (" + $_.Exception.Message + ")") -Level "WARN"
+    }
+    $merged = Merge-KbLists -HistoryList $history -HotfixList $hotfix
+    Write-Log -Message ("Detected " + $merged.Count + " KB updates (" + @($history).Count + " from the Windows Update history incl. Store-serviced updates, " + @($hotfix).Count + " from Get-HotFix, duplicates merged)")
+    return $merged
 }
 
 function Read-State {
@@ -872,7 +920,7 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
         [void]$sb.AppendLine(('<p class="kbmeta">Showing the ' + $MaxKbsInReport + ' most recent of ' + $KbList.Count + ' installed updates.</p>'))
     }
     if ($KbList.Count -eq 0) {
-        [void]$sb.AppendLine('<p>No KB updates were detected on this PC.</p>')
+        [void]$sb.AppendLine('<p>No KB updates were detected on this PC. This tool reads the local Windows Update history and the Get-HotFix list; some components (for example Store-serviced or Enterprise-managed packages) do not report to either source, so the list may be shorter than what Windows Update itself shows.</p>')
     }
     [void]$sb.AppendLine('</section>')
 
@@ -1086,7 +1134,6 @@ try {
     $osInfo = Get-OsInfo
     Write-Log -Message ("OS: version " + $osInfo.DisplayVersion + ", build " + $osInfo.FullBuild + ", edition " + $osInfo.Edition + ", Windows11=" + $osInfo.IsWindows11 + ", Insider=" + $osInfo.IsInsider)
     $kbList = Get-InstalledKbs
-    Write-Log -Message ("Detected " + $kbList.Count + " KB updates via Get-HotFix")
     $state = Read-State
     if ($state) { $startupRegistered = [bool](Get-CardProperty $state "startupTaskRegistered") }
     $acknowledged = @()

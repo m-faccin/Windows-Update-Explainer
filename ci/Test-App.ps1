@@ -223,6 +223,32 @@ Assert ($src -match '\[switch\]\$Uninstall') "CLI exposes -Uninstall"
 Assert ($src -match '\[string\]\$AckMode = ""') "CLI exposes -AckMode"
 Assert ($src -match '\[int\]\$AckSeconds = 0') "CLI exposes -AckSeconds"
 
+Write-Host "== 6e1. KB detection from Windows Update history + Get-HotFix =="
+$histList = @(
+    [pscustomobject]@{ Id = "KB5000001"; InstalledOn = "2026-10-01" }
+    [pscustomobject]@{ Id = "KB5000003"; InstalledOn = "" }
+)
+$hfList = @(
+    [pscustomobject]@{ Id = "KB5000001"; InstalledOn = "2026-09-01" }
+    [pscustomobject]@{ Id = "KB5000002"; InstalledOn = "2026-08-15" }
+    [pscustomobject]@{ Id = "KB5000003"; InstalledOn = "2026-07-20" }
+)
+$mergedKbs = Merge-KbLists -HistoryList $histList -HotfixList $hfList
+Assert ($mergedKbs.Count -eq 3) "union of history + Get-HotFix deduplicates KB ids"
+Assert ($mergedKbs[0].Id -eq "KB5000003" -and $mergedKbs[1].Id -eq "KB5000002" -and $mergedKbs[2].Id -eq "KB5000001") "merged KB list sorted newest id first"
+Assert ($mergedKbs[2].InstalledOn -eq "2026-10-01") "history install date wins over Get-HotFix date"
+Assert ($mergedKbs[0].InstalledOn -eq "2026-07-20") "Get-HotFix date fills an empty history date"
+$mergedEvil = Merge-KbLists -HistoryList @([pscustomobject]@{ Id = 'KB<script>'; InstalledOn = "" }) -HotfixList @()
+Assert ($mergedEvil.Count -eq 0) "non-KB ids never enter the merged list"
+Assert ($src -match 'Microsoft\.Update\.Session') "KB detection queries the Windows Update history (COM)"
+Assert ($src -match 'ResultCode -ne 2') "WU history only counts succeeded installs (ResultCode 2/3)"
+$live = Get-InstalledKbs
+if ($PSVersionTable.Platform -eq "Win32NT") {
+    Assert ($null -ne $live) "Get-InstalledKbs returns without error on Windows"
+} else {
+    Assert (@($live).Count -eq 0) "Get-InstalledKbs degrades to an empty list when both sources are unavailable"
+}
+
 Write-Host "== 6e. Remote DB candidate validation =="
 $goodJson = '{"meta":{"updatedAt":"2026-01-02T03:04:05Z"},"updates":{"KB5127648":{"build":"26100.9711","date":"2026-10","cards":[],"knownIssues":[]}}}'
 Assert (Test-RemoteDb -RawJson $goodJson -Candidate ($goodJson | ConvertFrom-Json)) "valid remote DB accepted"
