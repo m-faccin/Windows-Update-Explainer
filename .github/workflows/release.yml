@@ -36,6 +36,35 @@ jobs:
         shell: pwsh
         run: .\packaging\Build-Exe.ps1 -OutputDir dist
 
+      - name: Code-sign the EXE with Azure Trusted Signing (guarded - runs only when the signing secrets are set)
+        if: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.TRUSTED_SIGNING_ENDPOINT != '' && secrets.TRUSTED_SIGNING_ACCOUNT_NAME != '' && secrets.TRUSTED_SIGNING_CERT_PROFILE != '' }}
+        uses: azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0 (pinned)
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_CERT_PROFILE }}
+          files: ${{ github.workspace }}/dist/Windows-Update-Explainer.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Windows Update Explainer
+          description-url: https://github.com/m-faccin/Windows-Update-Explainer
+          timeout: 600
+
+      - name: Report the EXE signature status
+        shell: pwsh
+        run: |
+          $exe = "dist\\Windows-Update-Explainer.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.SignerCertificate) {
+            Write-Host ("Authenticode signature: " + $sig.Status + " | signer: " + $sig.SignerCertificate.Subject)
+          } else {
+            Write-Warning "EXE is unsigned: the Azure Trusted Signing secrets are not all set, so the signing step was skipped and this build will be published unsigned."
+          }
+
       - name: Publish EXE to the latest release
         shell: pwsh
         env:
