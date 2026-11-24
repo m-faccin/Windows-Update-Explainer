@@ -25,7 +25,7 @@ A serverless curation pipeline (GitHub Actions, daily) keeps the feature databas
 
 ## Usage for end users
 
-**Single-file EXE (recommended):** build it on any Windows machine with `packaging\Build-Exe.ps1` (needs the PS2EXE module once: run with `-InstallPS2EXE`), then copy `dist\Windows-Update-Explainer.exe` to the target PC. The EXE contains the whole layout and the bundled feature DB; the only runtime requirement is PowerShell, which is preinstalled on Windows. Run it once — it registers a logon task and the `wue-ack://` handler automatically (or force it any time with `-RegisterStartup`).
+**Single-file EXE (recommended):** download the latest build straight from GitHub — [Windows-Update-Explainer.exe](https://github.com/m-faccin/Windows-Update-Explainer/releases/latest/download/Windows-Update-Explainer.exe) (stable URL: `releases/latest/download/...`, always points at the newest build). The EXE contains the whole layout and the bundled feature DB; the only runtime requirement is PowerShell, which is preinstalled on Windows. Run it once — it registers a logon task and the `wue-ack://` handler automatically (or force it any time with `-RegisterStartup`). To build it yourself instead, run `packaging\Build-Exe.ps1` on any Windows machine (needs the PS2EXE module once: run with `-InstallPS2EXE`); CI does the same automatically (see below).
 
 **Folder distribution:** download the whole `app/` folder to the Windows 11 PC, e.g. `C:\Tools\Windows-Update-Explainer\app\`, then run `Update-Explainer.bat` (visible) or right-click `Update-Explainer.ps1` > **Run with PowerShell**. The first run registers the logon task (silent `-Boot` run) and the ack protocol.
 
@@ -50,7 +50,7 @@ The report always works offline. If the optional DB refresh fails (offline, URL 
 The app ships with `$FeatureDbUrl` pointing at the public mirror repo:
 
 ```powershell
-$FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json"
+$FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 ```
 
 That single variable near the top of `app/Update-Explainer.ps1` is the only place to change. Set it to `""` for a fully offline, zero-network experience, or to your own host (e.g. `https://updates.faccin.me/features.json`) if you self-host `docs/features.json`. The fetch has an 8-second timeout and silently falls back to the bundled `app/features.json` on any failure, so the report always works offline.
@@ -89,11 +89,12 @@ The report is a single self-contained HTML file that never loads remote resource
    - Variable `LLM_BASE_URL` — e.g. `https://api.openai.com/v1` (any OpenAI-compatible base URL).
    - Variable `LLM_MODEL` — e.g. `gpt-4o-mini`.
    - Secret `MIRROR_PAT` — a fine-grained personal access token with **Contents: read and write** on the public mirror repo only. Never commit it; it lives only in repo secrets.
-   - Variable `MIRROR_REPO` — optional; defaults to `m-faccin/WIndows-Update-Explainer_DB`. Set it if your mirror repo has a different name.
-2. **Public mirror repo**: create one public repo (here: `m-faccin/WIndows-Update-Explainer_DB`) that holds only `features.json`. The `publish.yml` workflow pushes `docs/features.json` there on every push to `main` that touches a DB file (including commits made by the daily curator), and on manual dispatch. End users fetch it anonymously from:
-   `https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json`
+   - Variable `MIRROR_REPO` — optional; defaults to `m-faccin/Windows-Update-Explainer_DB`. Set it if your mirror repo has a different name.
+2. **EXE releases**: `.github/workflows/release.yml` runs on every push to `main` that changes `app/Update-Explainer.ps1`, `packaging/` or `ci/Common.psm1` (and on manual dispatch) on a `windows-latest` runner: it installs PS2EXE, builds `dist\Windows-Update-Explainer.exe`, uploads it to the moving `latest` release (so `releases/latest/download/Windows-Update-Explainer.exe` always serves the newest build), and commits `meta.latestAppVersion` + `meta.downloadUrl` into `db/docs/app/features.json` so end users get the in-report "new version available" card pointing at that download URL (the commit then triggers `publish.yml`, which mirrors the DB). Code signing (Azure Trusted Signing) plugs into this workflow as one guarded step once the secrets are configured.
+3. **Public mirror repo**: create one public repo (here: `m-faccin/Windows-Update-Explainer_DB`) that holds only `features.json`. The `publish.yml` workflow pushes `docs/features.json` there on every push to `main` that touches a DB file (including commits made by the daily curator), and on manual dispatch. End users fetch it anonymously from:
+   `https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json`
    Note: GitHub Pages on a **private** repo requires visitors to log in to GitHub, so it cannot serve end users anonymously. The public mirror repo (or your own host, e.g. `https://updates.faccin.me/features.json`) is the supported path. The app does not care where the file comes from.
-3. **Workflows**: `.github/workflows/curate.yml` runs daily at 14:00 UTC (`cron: '0 14 * * *'`) and on manual dispatch, on `ubuntu-latest` with the preinstalled `pwsh`, with `permissions: contents: write` so it can commit. It never commits an invalid database: everything is validated through `ci/Common.psm1` before writing, and failed KBs are skipped and retried on the next run. `.github/workflows/publish.yml` mirrors `docs/features.json` to the public repo (see step 2).
+4. **Workflows**: `.github/workflows/curate.yml` runs daily at 14:00 UTC (`cron: '0 14 * * *'`) and on manual dispatch, on `ubuntu-latest` with the preinstalled `pwsh`, with `permissions: contents: write` so it can commit. It never commits an invalid database: everything is validated through `ci/Common.psm1` before writing, and failed KBs are skipped and retried on the next run. `.github/workflows/publish.yml` mirrors `docs/features.json` to the public repo (see step 3).
 
 ## Curation loop (maintainer, local)
 
@@ -167,7 +168,7 @@ The seed database covers the real October 2026 stable-channel releases: Windows 
 - Annual updates (e.g. 26H2) are enablement packages: the report shows **"what became available"**, not a strict build diff.
 - Uncurated KBs get an auto-generated local stub card linking to the Microsoft KB page, a WinCentral search, and `ms-settings:windowsupdate`.
 - Features in gradual rollout are flagged "may not be visible on your device yet".
-- If `meta.latestAppVersion` in the DB is newer than the app's `$AppVersion`, the report shows a "new version available" card with `downloadUrl` and `changelog`.
+- If `meta.latestAppVersion` in the DB is newer than the app's `$AppVersion`, the report shows a "new version available" card with `downloadUrl` (set by `release.yml` to the stable `releases/latest/download/Windows-Update-Explainer.exe` URL) and `changelog` — that card is the updater: users download the newer EXE and replace the old one; the logon task keeps pointing at whatever is installed.
 - The report is opened at startup only for updates not yet acknowledged; acknowledgment (passive timer or button) is recorded locally in `state.json` and never re-shown.
 - `Update-Explainer.ps1` and `ci/Curate-Features.ps1` are PowerShell **5.1** compatible; `ci/CI-Curate.ps1` runs on pwsh 7.
 
@@ -180,4 +181,4 @@ The seed database covers the real October 2026 stable-channel releases: Windows 
 - [x] **Acknowledgment flow**: the report is shown only for unacknowledged updates; the page marks itself read passively after `ackSeconds` (default 10) or actively via the button, persistently via `wue-ack://`; mode changeable any time (`-AckMode`/`-AckSeconds`, `config.json`, or the in-page selector). State is pruned to installed KBs each run and the log is capped at 512 KB.
 - [x] **Single-file EXE packaging**: `packaging/Build-Exe.ps1` embeds `app/features.json` as base64 into the script and compiles `Windows-Update-Explainer.exe` with PS2EXE; folder distribution keeps `app/Update-Explainer.bat`/`.vbs` launchers.
 - [x] **Updates grouped by month** on one page (TOC + KB chips + NEW badges), with a "latest known update" status line.
-- [x] Public mirror distribution of `features.json` (done: public repo `WIndows-Update-Explainer_DB` + `.github/workflows/publish.yml`; default `$FeatureDbUrl` points at its raw URL).
+- [x] Public mirror distribution of `features.json` (done: public repo `Windows-Update-Explainer_DB` + `.github/workflows/publish.yml`; default `$FeatureDbUrl` points at its raw URL).

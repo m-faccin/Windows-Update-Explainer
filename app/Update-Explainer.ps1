@@ -10,7 +10,7 @@ param(
 )
 
 $AppVersion = "2.0.0"
-$FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/WIndows-Update-Explainer_DB/main/features.json"
+$FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
 $StartupTaskName = "Windows Update Explainer"

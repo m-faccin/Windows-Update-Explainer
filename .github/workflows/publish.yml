@@ -24,7 +24,7 @@ jobs:
       - name: Push features.json to the public mirror repo
         env:
           GH_TOKEN: ${{ secrets.MIRROR_PAT }}
-          MIRROR_REPO: ${{ vars.MIRROR_REPO || 'm-faccin/WIndows-Update-Explainer_DB' }}
+          MIRROR_REPO: ${{ vars.MIRROR_REPO || 'm-faccin/Windows-Update-Explainer_DB' }}
         run: |
           set -e
           if [ -z "$GH_TOKEN" ]; then

@@ -128,7 +128,12 @@ Assert ($html -match 'href="#kb-KB5127936"') "chip links to kb-KB5127936"
 $newCount = ([regex]::Matches($html, '<span class="newbadge">NEW</span>')).Count
 Assert ($newCount -eq 4) ("each of the 2 pending KBs has a NEW badge in its chip and in its article header (got " + $newCount + ")")
 Assert ($html -match 'Latest known update: KB5127936') "latest known update line"
-Assert ($html -match 'Feature DB last updated: 2026-11-23 19:30:55 UTC') "updatedAt normalized from DateTime to ISO display"
+$rawDb = Get-Content -Raw -Path $BundledDbPath
+$expectedStamp = ""
+if ($rawDb -match '"updatedAt":\s*"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z"') {
+    $expectedStamp = "$($Matches[1])-$($Matches[2])-$($Matches[3]) $($Matches[4]):$($Matches[5]):$($Matches[6]) UTC"
+}
+Assert ($expectedStamp -ne "" -and $html.Contains("Feature DB last updated: " + $expectedStamp)) "updatedAt normalized from DateTime to ISO display ($expectedStamp)"
 Assert ($html -match 'up to date with the latest known update') "PC reported up to date (UBR 9818 >= 9818)"
 Assert ($html -match 'First run on this PC') "first-run notice"
 

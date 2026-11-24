@@ -1,0 +1,83 @@
+name: Build and release EXE
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - app/Update-Explainer.ps1
+      - packaging/**
+      - ci/Common.psm1
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-exe
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install PS2EXE
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
+          Install-Module PS2EXE -Scope CurrentUser -Force -AllowClobber
+          Get-Module -ListAvailable PS2EXE | Select-Object Name, Version
+
+      - name: Build the single-file EXE
+        shell: pwsh
+        run: .\packaging\Build-Exe.ps1 -OutputDir dist
+
+      - name: Publish EXE to the latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "dist\Windows-Update-Explainer.exe"
+          if (-not (Test-Path $exe)) { throw "EXE not found at $exe" }
+          $null = gh release view latest 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create latest --title "Latest build of Windows Update Explainer" --notes "Automatically rebuilt on every push to main that changes the app. Download Windows-Update-Explainer.exe and run it once on a Windows 11 PC."
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
+          gh release upload latest $exe --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          Write-Host "Stable download URL: https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/Windows-Update-Explainer.exe"
+
+      - name: Announce the new app version in the feature DB meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = Get-Content -Raw -Path "app\Update-Explainer.ps1" -Encoding UTF8
+          if ($src -notmatch '\$AppVersion = "([^"]+)"') { throw "Could not read `$AppVersion from the app script" }
+          $appVersion = $Matches[1]
+          $downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/Windows-Update-Explainer.exe"
+          $stamp = "{0:yyyy-MM-ddTHH:mm:ssZ}" -f (Get-Date).ToUniversalTime()
+          Import-Module .\ci\Common.psm1 -Force
+          foreach ($p in @("db\features.json", "docs\features.json", "app\features.json")) {
+            $db = Get-Content -Raw -Path $p -Encoding UTF8 | ConvertFrom-Json
+            $db.meta.latestAppVersion = $appVersion
+            $db.meta.downloadUrl = $downloadUrl
+            $db.meta.updatedAt = $stamp
+            Set-Content -Path $p -Value ($db | ConvertTo-Json -Depth 16) -Encoding UTF8
+            Test-Database -Path $p | Out-Null
+          }
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add db\features.json docs\features.json app\features.json
+          $staged = git diff --cached --name-only
+          if ($staged) {
+            git commit -m "chore: announce app v$appVersion in feature DB meta (downloadUrl -> latest release)"
+            git push origin HEAD:main
+            Write-Host "Announced v$appVersion in the feature DB meta; publish.yml will mirror it to the public DB repo."
+          } else {
+            Write-Host "DB meta already up to date (v$appVersion); nothing to commit."
+          }
