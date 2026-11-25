@@ -97,7 +97,15 @@ function Get-MicrosoftRecentKbArticles {
             $date = [datetime]$d.Value
             if ($date -lt $cutoff) { continue }
             $kb = $k.Value.ToUpperInvariant()
-            if (-not $map.Contains($kb)) { $map[$kb] = ("https://support.microsoft.com/help/" + $kb) }
+            if ($map.Contains($kb)) { continue }
+            $url = "https://support.microsoft.com/help/" + $kb
+            foreach ($a in [regex]::Matches($row.Value, '<a\b[^>]*?href="([^"]+)"[^>]*>(.*?)</a>', 'Singleline,IgnoreCase')) {
+                if (($a.Groups[2].Value -match $kb) -or ($a.Groups[1].Value -match ('kb' + $kb.Substring(2)))) {
+                    try { $url = ([uri]::new([uri]$MsReleaseInfoUrl, $a.Groups[1].Value)).AbsoluteUri } catch { }
+                    break
+                }
+            }
+            $map[$kb] = $url
         }
         Write-Host ("Microsoft release health scan: " + $map.Count + " KB(s) with an availability date in the last " + $DaysBack + " days")
     } catch {
@@ -260,6 +268,8 @@ foreach ($kb in $newKbs) {
     } catch {
         $errMsg = $_.Exception.Message
         if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $errMsg = $errMsg + " | " + $_.ErrorDetails.Message }
+        $errMsg = ($errMsg -split "`r?`n")[0]
+        if ($errMsg.Length -gt 300) { $errMsg = $errMsg.Substring(0, 300) + " ..." }
         $hint = ""
         if ($errMsg -match 'insufficient_quota|billing|credit|exceeded your current quota|429') {
             $hint = " [hint: the LLM account has no credits or hit a rate limit - add billing at the provider, or switch provider via the LLM_API_KEY secret and the LLM_BASE_URL/LLM_MODEL variables; see README 'GitHub setup' step 1]"
