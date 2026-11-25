@@ -192,6 +192,7 @@ function Merge-KbPayload {
     $kbKey = ([string]$Payload.kb).ToUpperInvariant()
     if ($kbKey -ne "") { $Kb = $kbKey }
     if ($Kb -notmatch '^KB\d+$') { throw ("Payload for " + $Kb + " has invalid kb field") }
+    $createdNew = $false
     if (-not $Db.updates.PSObject.Properties[$Kb]) {
         $Db.updates | Add-Member -MemberType NoteProperty -Name $Kb -Value ([pscustomobject]@{
             build = ""
@@ -199,6 +200,7 @@ function Merge-KbPayload {
             cards = @()
             knownIssues = @()
         })
+        $createdNew = $true
     }
     $target = $Db.updates.PSObject.Properties[$Kb].Value
     if ($Payload.PSObject.Properties["build"] -and $null -ne $Payload.build -and ([string]$Payload.build).Trim() -ne "") {
@@ -224,6 +226,10 @@ function Merge-KbPayload {
         $kiWrapper = [pscustomobject]@{ knownIssues = @($Payload.knownIssues) }
         $kiWrapper = ConvertTo-AsciiUpdate -Update $kiWrapper
         $target.knownIssues = $kiWrapper.knownIssues
+    }
+    if ($merged -eq 0 -and $createdNew) {
+        [void]$Db.updates.PSObject.Properties.Remove($Kb)
+        return 0
     }
     return $merged
 }
@@ -262,9 +268,13 @@ foreach ($kb in $newKbs) {
         $articleText = Get-ArticleText -Url $articles[$kb]
         $payload = Invoke-LlmCards -Kb $kb -ArticleUrl $articles[$kb] -ArticleText $articleText
         $count = Merge-KbPayload -Db $db -SeenIds $seen -Kb $kb -Payload $payload
-        Write-Host ("Curated " + $kb + ": " + $count + " card(s) merged")
-        $curated += $kb
-        $changed = $true
+        if ($count -gt 0) {
+            Write-Host ("Curated " + $kb + ": " + $count + " card(s) merged")
+            $curated += $kb
+            $changed = $true
+        } else {
+            Write-Warning ("LLM returned no cards for " + $kb + "; entry not kept, will retry next run")
+        }
     } catch {
         $errMsg = $_.Exception.Message
         if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $errMsg = $errMsg + " | " + $_.ErrorDetails.Message }
@@ -303,7 +313,19 @@ git add db/features.json docs/features.json app/features.json
 $pending = git diff --cached --name-only
 if ($pending) {
     git commit -m ("chore(curate): add feature cards for " + ($curated -join ", "))
-    git push
+    git fetch --unshallow origin main 2>$null
+    if ($LASTEXITCODE -ne 0) { git fetch --depth=100 origin main }
+    git rebase origin/main
+    if ($LASTEXITCODE -ne 0) {
+        git checkout --theirs db/features.json docs/features.json app/features.json 2>$null
+        git add db/features.json docs/features.json app/features.json
+        git -c core.editor=true rebase --continue 2>$null
+    }
+    git push origin HEAD:main
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning ("git push to main was rejected; the curated database was NOT published (the commit stayed on the runner). Re-run the workflow.")
+        exit 1
+    }
     Write-Host "Committed and pushed updated feature database"
 } else {
     Write-Host "No file changes after curation; nothing to commit"
