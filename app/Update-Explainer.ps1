@@ -378,12 +378,14 @@ function Write-Config {
 function ConvertFrom-ConfigPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://config\?(.+)$') {
-        return [pscustomobject]@{ Ok = $false; Error = "not a wue-ack://config?... payload"; Mode = ""; Seconds = -1 }
+    if ($p -notmatch '^wue-ack://config/([a-f0-9]{8,64})(\?(.+))?$') {
+        return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://config/<report-id>?..."; Mode = ""; Seconds = -1; ReportId = "" }
     }
-    $pairs = $Matches[1] -split "&"
+    $reportId = $Matches[1]
+    $pairs = @()
+    if ($Matches[2]) { $pairs = $Matches[3] -split "&" }
     if ($pairs.Count -lt 1 -or $pairs.Count -gt 2) {
-        return [pscustomobject]@{ Ok = $false; Error = "config query must have 1-2 parameters"; Mode = ""; Seconds = -1 }
+        return [pscustomobject]@{ Ok = $false; Error = "config query must have 1-2 parameters"; Mode = ""; Seconds = -1; ReportId = $reportId }
     }
     $mode = ""
     $secs = -1
@@ -394,16 +396,16 @@ function ConvertFrom-ConfigPayload {
             $secs = 0
             try { $secs = [int]$Matches[1] } catch { $secs = -1 }
         } else {
-            return [pscustomobject]@{ Ok = $false; Error = ("bad query parameter '" + $pair + "'"); Mode = ""; Seconds = -1 }
+            return [pscustomobject]@{ Ok = $false; Error = ("bad query parameter '" + $pair + "'"); Mode = ""; Seconds = -1; ReportId = $reportId }
         }
     }
     if ($mode -eq "" -and $secs -lt 0) {
-        return [pscustomobject]@{ Ok = $false; Error = "config query is empty"; Mode = ""; Seconds = -1 }
+        return [pscustomobject]@{ Ok = $false; Error = "config query is empty"; Mode = ""; Seconds = -1; ReportId = $reportId }
     }
     if ($secs -ge 0 -and ($secs -lt 3 -or $secs -gt 3600)) {
-        return [pscustomobject]@{ Ok = $false; Error = "secs must be 3-3600"; Mode = ""; Seconds = -1 }
+        return [pscustomobject]@{ Ok = $false; Error = "secs must be 3-3600"; Mode = ""; Seconds = -1; ReportId = $reportId }
     }
-    return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs }
+    return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs; ReportId = $reportId }
 }
 
 function Test-RemoteDb {
@@ -700,7 +702,9 @@ $AckScript = @'
   }
   if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack(); }); }
   function saveCfg() {
-    var u = 'wue-ack://config?mode=' + sel.value + '&secs=' + num.value;
+    var rid = bar.getAttribute('data-report-id');
+    if (!rid) { st.textContent = 'Could not save: this page is missing its report id. Open a fresh report and change the mode there.'; return; }
+    var u = 'wue-ack://config/' + rid + '?mode=' + sel.value + '&secs=' + num.value;
     st.textContent = 'Saved: future reports will use "' + sel.value + '" mode' + (sel.value === 'auto' ? ' (' + num.value + ' s)' : '') + '.';
     try { window.location.href = u; } catch (e) {}
   }
@@ -996,7 +1000,7 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
         $selAuto = ""
         $selManual = ""
         if ($ackModeSafe -eq "manual") { $selManual = " selected" } else { $selAuto = " selected" }
-        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '">'))
+        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '" data-report-id="' + $ReportId + '">'))
         [void]$sb.AppendLine(('<span id="acktext">' + (Esc $ackText) + '</span>'))
         [void]$sb.AppendLine(('<a id="ackbtn" class="btn" href="' + $ackUrl + '">I''ve read this - mark as read</a>'))
         [void]$sb.AppendLine('<span id="ackstatus" aria-live="polite"></span>')
@@ -1478,17 +1482,27 @@ if (@($movedLegacy).Count -gt 0) {
 function Invoke-Ack {
     param([string]$Payload, [switch]$NoPopups)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -match '^wue-ack://config(\?.*)?$') {
+    if ($p -match '^wue-ack://config(/|\?)') {
         $cfgRes = ConvertFrom-ConfigPayload -Payload $p
         if (-not $cfgRes.Ok) {
             Write-Log -Message ("Rejected config payload: " + $cfgRes.Error) -Level "WARN"
+            return 1
+        }
+        $stateCfg = Read-State
+        $knownCfgIds = @()
+        if ($stateCfg) { $knownCfgIds = ConvertTo-SafeArray (Get-CardProperty $stateCfg "recentReportIds") }
+        $lastCfgId = [string](Get-CardProperty $stateCfg "lastReportId")
+        if ($lastCfgId -ne "") { $knownCfgIds += $lastCfgId }
+        $knownCfgIds = @($knownCfgIds | Where-Object { $_ -ne "" } | Select-Object -Unique)
+        if ($knownCfgIds -notcontains $cfgRes.ReportId) {
+            Write-Log -Message ("Rejected config payload: report id is not one of the reports recently issued on this PC (known: " + ($knownCfgIds -join ", ") + "); the link did not come from one of our report pages, so the ack settings are unchanged") -Level "WARN"
             return 1
         }
         $cfg = Read-Config
         if ($cfgRes.Mode -ne "") { $cfg.ackMode = $cfgRes.Mode }
         if ($cfgRes.Seconds -ge 0) { $cfg.ackSeconds = $cfgRes.Seconds }
         Write-Config -Config $cfg
-        Write-Log -Message ("Ack configuration updated via report page: ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (saved to " + $ConfigPath + ")")
+        Write-Log -Message ("Ack configuration updated via report page (report " + $cfgRes.ReportId + "): ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (saved to " + $ConfigPath + ")")
         return 0
     }
     $ackResult = ConvertFrom-AckPayload -Payload $Payload

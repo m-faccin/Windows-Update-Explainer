@@ -176,7 +176,9 @@ Assert ($html -match 'Closing it before 30 seconds leaves the update waiting for
 Assert ($html -match 'aria-live="polite"') "ack status is aria-live"
 Assert ($html -match 'id="cfgmode"') "in-page mode selector present (changeable at any point)"
 Assert ($html -match '<option value="auto" selected>') "current mode preselected in the selector"
-Assert ($html -match "wue-ack://config\?mode=") "in-page control persists mode via wue-ack://config"
+Assert ($html -match [regex]::Escape("var u = 'wue-ack://config/' + rid + '?mode=' + sel.value + '&secs=' + num.value;")) "in-page control persists mode via wue-ack://config/<report-id>"
+Assert ($html -match 'data-report-id="0123456789ab"') "ack bar carries the report id for the config payload"
+Assert ($html -match [regex]::Escape("if (!rid) { st.textContent = 'Could not save: this page is missing its report id.")) "a page without a report id cannot save config"
 Assert ($html -notmatch "var url = '") "no server-generated code inside the ack script (fully static, CSP-hashable)"
 $scriptMatch = [regex]::Match($html, '(?s)<script>(.*?)</script>')
 Assert ($scriptMatch.Success) "inline ack script present when updates are pending"
@@ -227,15 +229,20 @@ $a3 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB1,<scrip
 Assert (-not $a3.Ok) "kbs with markup rejected"
 $a4 = ConvertFrom-AckPayload -Payload ('wue-ack://ack/0123456789ab?kbs=' + (1..51 | ForEach-Object { "KB$_" }) -join ",")
 Assert (-not $a4.Ok) "more than 50 KBs rejected"
-$c1 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual&secs=30'
-Assert ($c1.Ok -and $c1.Mode -eq "manual" -and $c1.Seconds -eq 30) "valid config payload (mode+secs)"
-$c2 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual'
+$c1 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=manual&secs=30'
+Assert ($c1.Ok -and $c1.Mode -eq "manual" -and $c1.Seconds -eq 30 -and $c1.ReportId -eq "0123456789ab") "valid config payload (mode+secs, report id parsed)"
+$c2 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=manual'
 Assert ($c2.Ok -and $c2.Mode -eq "manual" -and $c2.Seconds -eq -1) "config payload with mode only"
-$c3 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=5'
+$c3 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?secs=5'
 Assert ($c3.Ok -and $c3.Mode -eq "" -and $c3.Seconds -eq 5) "config payload with secs only"
-Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=9999').Ok) "secs above 3600 rejected"
-Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=evil').Ok) "invalid mode rejected"
-Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?x=1').Ok) "unknown parameter rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?secs=9999').Ok) "secs above 3600 rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=evil').Ok) "invalid mode rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?x=1').Ok) "unknown parameter rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual&secs=30').Ok) "config payload without a report id is rejected (foreign-source protection)"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/zzzz?mode=manual').Ok) "non-hex report id rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab').Ok) "config payload without any parameter is rejected"
+Assert ($src -match [regex]::Escape('if ($knownCfgIds -notcontains $cfgRes.ReportId)')) "the handler binds config payloads to recently issued report ids"
+Assert ($src -match [regex]::Escape('the ack settings are unchanged')) "a rejected config payload logs that nothing was changed"
 $cfgDefault = Read-Config
 Assert ($cfgDefault.ackMode -eq "auto" -and $cfgDefault.ackSeconds -eq 30) "Read-Config defaults to auto/30 when no file"
 Write-Config -Config ([pscustomobject]@{ ackMode = "manual"; ackSeconds = 45 })
@@ -403,6 +410,19 @@ if ($PSVersionTable.Platform -eq "Win32NT") {
     Assert ($rcRecent -eq 0) "ack accepted for any of the recently issued report ids (concurrent/double launch)"
     $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648' -NoPopups
     Assert ($rcOld -eq 1) "ack with a report id outside the recent list is rejected"
+    Write-Config -Config ([pscustomobject]@{ ackMode = "auto"; ackSeconds = 30 })
+    $rcCfgGood = Invoke-Ack -Payload 'wue-ack://config/aaaabbbbcccc?mode=manual&secs=45' -NoPopups
+    Assert ($rcCfgGood -eq 0) "config payload accepted when the report id is in the recent list"
+    $cfgAfter = Read-Config
+    Assert ($cfgAfter.ackMode -eq "manual" -and $cfgAfter.ackSeconds -eq 45) "config payload from a valid report page changes the ack settings"
+    $rcCfgBad = Invoke-Ack -Payload 'wue-ack://config/111122223333?mode=auto&secs=3' -NoPopups
+    Assert ($rcCfgBad -eq 1) "config payload with a foreign report id (e.g. from a malicious page) is rejected"
+    $cfgAfterBad = Read-Config
+    Assert ($cfgAfterBad.ackMode -eq "manual" -and $cfgAfterBad.ackSeconds -eq 45) "a rejected config payload leaves the ack settings unchanged"
+    $rcCfgNoId = Invoke-Ack -Payload 'wue-ack://config?mode=auto&secs=3' -NoPopups
+    Assert ($rcCfgNoId -eq 1) "legacy config payload without a report id is rejected"
+    $rcDataOnly = Invoke-Ack -Payload 'wue-ack://config/0123456789ab?mode=auto&secs=30' -NoPopups
+    Assert ($rcDataOnly -eq 0) "config payload accepted for the current report id (lastReportId)"
     Assert ($src -match '\[switch\]\$NoPopups') "programmatic ack callers can suppress the feedback popups"
     Assert (-not (Test-Path ($StatePath + ".tmp"))) "atomic state write leaves no temp file behind"
     $stateAfter = Get-Content -Raw -Path $StatePath -Encoding UTF8 | ConvertFrom-Json
