@@ -85,7 +85,17 @@ Windows Defender (and some other antivirus tools) may flag the downloaded `Windo
 
 Then **report the false positive to Bitdefender Labs** so the hash gets cleared for everyone: from the Quarantine entry use **Send to Bitdefender for analysis** and note it as a false positive, or fill the online form ([Incorrect Detection: report a false positive](https://www.bitdefender.com/consumer/support/answer/29358/)) and attach the EXE. Until the build is code-signed (below), each release is a new hash and can be flagged once more - submitting every build is what breaks the "keeps flagging" loop.
 
-On a **work PC with managed Defender** you cannot change these settings yourself - ask IT to allow the file, or use the folder distribution instead (a plain `.ps1` + `.bat` that antivirus rarely flags, since nothing is compiled).
+**The source files themselves (`.ps1` / `.bat` / `.vbs`) get flagged too:** cloning or unzipping this repo trips most scanners, because the folder distribution contains the same patterns malware uses:
+
+- `app/Update-Explainer.vbs` - a VBScript that launches `powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass` (a classic dropper signature),
+- `app/Update-Explainer.bat` - `powershell.exe ... -ExecutionPolicy Bypass -File ...`,
+- `app/Update-Explainer.ps1` - registers a hidden logon scheduled task (`Register-StartupTask`, `Register-ScheduledTask ... -Hidden`), a `wue-ack://` URL protocol handler under `HKCU:\Software\Classes` (`Register-AckProtocol`), an Apps-installed entry whose `UninstallString` is another hidden-bypass PowerShell command (`Register-UninstallEntry`), copies itself to `%LOCALAPPDATA%` and schedules its own deletion through a hidden `cmd` (`Remove-AppFiles`), and downloads the feature DB over HTTPS (`Get-RemoteDbStamp` / `Get-FeatureDb`, the only two network calls in the app).
+
+None of that executes anything untrusted: the only network egress in `app/` is the single `$FeatureDbUrl` at the top of the script, and the downloaded JSON is only ever parsed with `ConvertFrom-Json` - there is no `Invoke-Expression`, `-EncodedCommand`, `DownloadString` or `WebClient` anywhere in `app/` (verify with `Select-String -Path app\\Update-Explainer.ps1 -Pattern 'Invoke-Expression|iex|-enc|DownloadString'`, which finds nothing). The base64 blob the EXE build embeds is likewise decoded and parsed as JSON only.
+
+**Fix on your PC:** exclude the folder you cloned/downloaded (e.g. `C:\Tools\Windows-Update-Explainer`) - Bitdefender: **Protection → Antivirus → Settings → Manage Exceptions → Add Exception → folder path**, Antivirus module ticked - then restore the quarantined files or re-clone. Source scripts cannot be code-signed in practice (only the EXE can, see below), so an exclusion plus a false-positive submission to your AV vendor is the practical route for the folder distribution.
+
+On a **work PC with managed Defender** you cannot change these settings yourself - ask IT to allow the file, or use the folder distribution with an AV exclusion for its folder (see above).
 
 **For long-term relief**, the maintainer options are: configure the signing secrets (Azure Trusted Signing, already wired in `release.yml`), submit the false positive to Microsoft ([File submission portal](https://www.microsoft.com/wdsi/filesubmission/)) and to Bitdefender ([false-positive form](https://www.bitdefender.com/consumer/support/answer/29358/)) so the hash gets cleared, or both - signed builds with reputation are rarely flagged.
 
