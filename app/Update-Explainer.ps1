@@ -10,7 +10,7 @@ param(
     [switch]$Uninstall
 )
 
-$AppVersion = "2.3.1"
+$AppVersion = "2.4.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
@@ -59,6 +59,18 @@ function Show-InfoPopup {
         [void][System.Windows.Forms.MessageBox]::Show($Message, "Windows Update Explainer", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
     } catch {
         Write-Log -Message ("Could not show info popup (System.Windows.Forms unavailable): " + $Message) -Level "WARN"
+    }
+}
+
+function Show-ConfirmPopup {
+    param([string]$Message)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $r = [System.Windows.Forms.MessageBox]::Show($Message, "Windows Update Explainer", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        return ($r -eq [System.Windows.Forms.DialogResult]::Yes)
+    } catch {
+        Write-Log -Message ("Could not show the confirmation dialog (" + $_.Exception.Message + "); a headless upgrade proceeds") -Level "WARN"
+        return $true
     }
 }
 
@@ -123,6 +135,7 @@ function Get-WorkDir {
     foreach ($dir in @($PreferredDir, $FallbackDir)) {
         if ($dir -eq "") { continue }
         if (-not (Test-Path $dir)) {
+            if ($dir -ne $PreferredDir) { continue }
             try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch { continue }
         }
         $probe = Join-Path $dir ".write-probe"
@@ -1098,6 +1111,7 @@ function Move-UpgradeHistory {
             try {
                 if (Test-Path $d) {
                     Remove-Item -Path $s -Force -ErrorAction Stop
+                    Write-Log -Message ("Kept the newer '" + $n + "' already present in the data folder; discarded the older copy from the previous install")
                 } else {
                     Move-Item -Path $s -Destination $d -Force -ErrorAction Stop
                     $moved += $n
@@ -1128,9 +1142,32 @@ function Move-UpgradeHistory {
     return $moved
 }
 
+function Test-SafeAppPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $fixed = ($Path -replace '/+', '\')
+    $sep = $fixed.LastIndexOf('\')
+    if ($sep -lt 1) { return $false }
+    $name = $fixed.Substring($sep + 1)
+    $dir = $fixed.Substring(0, $sep).TrimEnd('\')
+    if ($name -ine "Windows-Update-Explainer.exe" -and $name -ine "Update-Explainer.ps1") { return $false }
+    if ($dir -eq "" -or $dir -imatch '^[A-Za-z]:$' -or $dir -eq "\") { return $false }
+    foreach ($sysDir in @([Environment]::GetEnvironmentVariable("SystemRoot"), [Environment]::GetEnvironmentVariable("ProgramFiles"), [Environment]::GetEnvironmentVariable("ProgramFiles(x86)"))) {
+        if ($sysDir) {
+            $sysFixed = ($sysDir -replace '/+', '\').TrimEnd('\')
+            if ($dir.StartsWith($sysFixed + "\", [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+    }
+    return $true
+}
+
 function Remove-OldAppFile {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return }
+    if (-not (Test-SafeAppPath -Path $Path)) {
+        Write-Log -Message ("Refusing to remove the previous version file '" + $Path + "': it does not look like one of our app files in a safe location (the install record may be tampered with); delete it manually if you recognize it") -Level "WARN"
+        return
+    }
     $dir = Split-Path -Parent $Path
     $deleted = @()
     try {
@@ -1157,16 +1194,40 @@ function Invoke-UpgradeCleanup {
     $oldPath = ""
     if ($record) { $oldPath = $record.AppPath }
     if ($oldPath -eq "") { $oldPath = Get-RegisteredTaskPath }
-    if ($oldPath -ieq $ScriptPath) {
+    if ($oldPath -eq "" -or $oldPath -ieq $ScriptPath) {
+        if ($oldPath -ieq $ScriptPath) { Write-InstallRecord -AppPath $ScriptPath -WorkDir $WorkDir }
+        return $false
+    }
+    if (-not (Test-Path $oldPath)) {
+        Write-Log -Message ("The previously recorded install at '" + $oldPath + "' no longer exists; taking over")
         Write-InstallRecord -AppPath $ScriptPath -WorkDir $WorkDir
         return $false
     }
-    Write-Log -Message ("Previous install found at '" + $oldPath + "'; migrating history and retiring it")
+    if (-not (Test-SafeAppPath -Path $oldPath)) {
+        Write-Log -Message ("Refusing to treat '" + $oldPath + "' as a previous install: it does not look like one of our app files in a safe location (the install record may be tampered with)") -Level "WARN"
+        Write-InstallRecord -AppPath $ScriptPath -WorkDir $WorkDir
+        return $false
+    }
+    if ($Quiet -or $Boot) {
+        Write-Log -Message ("Previous install found at '" + $oldPath + "'; automatic replacement runs only in a visible run. Run the app normally (or with -Force) to replace it.") -Level "WARN"
+        return $false
+    }
+    $confirmed = Show-ConfirmPopup -Message ("A previous Windows Update Explainer install was found at:" + [Environment]::NewLine + $oldPath + [Environment]::NewLine + [Environment]::NewLine + "Replace it with this version? Your acknowledgment history and settings are kept and the old file is removed automatically.")
+    if (-not $confirmed) {
+        Write-Log -Message ("User chose to keep the previous install at '" + $oldPath + "'; no migration was done")
+        return $false
+    }
+    Write-Log -Message ("Replacing the previous install at '" + $oldPath + "'")
     $oldWorkDir = ""
     if ($record) { $oldWorkDir = $record.WorkDir }
-    if ($oldWorkDir -eq "") { $oldWorkDir = Get-WorkDir -PreferredDir (Split-Path -Parent $oldPath) }
-    $moved = Move-UpgradeHistory -OldWorkDir $oldWorkDir -NewWorkDir $WorkDir
-    if ($moved.Count -gt 0) { Write-Log -Message ("Kept from the previous install: " + ($moved -join ", ")) }
+    if ($oldWorkDir -eq "" -or -not (Test-Path $oldWorkDir)) {
+        $candidate = Split-Path -Parent $oldPath
+        if (Test-Path $candidate) { $oldWorkDir = $candidate } else { $oldWorkDir = "" }
+    }
+    if ($oldWorkDir -ne "") {
+        $moved = Move-UpgradeHistory -OldWorkDir $oldWorkDir -NewWorkDir $WorkDir
+        if ($moved.Count -gt 0) { Write-Log -Message ("Kept from the previous install: " + ($moved -join ", ")) }
+    }
     try {
         Register-Integration -TaskName $StartupTaskName
         Write-Log -Message "Startup task and wue-ack:// handler now point at this version"
@@ -1180,10 +1241,23 @@ function Invoke-UpgradeCleanup {
 }
 
 function Remove-AppFiles {
-    param([string]$Path)
+    param([string]$Path, $StartedAt = $null)
     $removed = @()
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return $removed }
+    if (-not (Test-SafeAppPath -Path $Path)) {
+        Write-Log -Message ("Refusing to remove app files at '" + $Path + "': the path does not look like one of our app files in a safe location; delete it manually if you recognize it") -Level "WARN"
+        return $removed
+    }
     if ($Path.ToLowerInvariant().EndsWith(".exe")) {
+        if ($null -ne $StartedAt) {
+            try {
+                $exeItem = Get-Item -Path $Path -ErrorAction Stop
+                if ($exeItem.LastWriteTime -gt $StartedAt) {
+                    Write-Log -Message ("The EXE at '" + $Path + "' was modified after this uninstall started (fresh download?); leaving it in place") -Level "WARN"
+                    return $removed
+                }
+            } catch { }
+        }
         $argLine = '/c ping -n 4 127.0.0.1 >nul & del /f /q "' + $Path + '"'
         try {
             Start-Process -FilePath $env:ComSpec -ArgumentList $argLine -WindowStyle Hidden -ErrorAction Stop
@@ -1215,6 +1289,7 @@ function Remove-AppFiles {
 }
 
 function Invoke-Uninstall {
+    $uninstallStartedAt = Get-Date
     $done = @()
     try {
         Unregister-ScheduledTask -TaskName $StartupTaskName -Confirm:$false -ErrorAction Stop
@@ -1243,7 +1318,7 @@ function Invoke-Uninstall {
         }
     }
     Write-Log -Message ("Uninstalled: " + $done -join "; ")
-    $appRemoved = Remove-AppFiles -Path $ScriptPath
+    $appRemoved = Remove-AppFiles -Path $ScriptPath -StartedAt $uninstallStartedAt
     if ($appRemoved.Count -gt 0) {
         Write-Log -Message ("App files removed: " + ($appRemoved -join ", "))
     }
@@ -1289,8 +1364,7 @@ function Invoke-Ack {
     }
     $ackResult = ConvertFrom-AckPayload -Payload $Payload
     if (-not $ackResult.Ok) {
-        Write-Log -Message ("Rejected ack payload: " + $ackResult.Error) -Level "WARN"
-        if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $ackResult.Error + [Environment]::NewLine + [Environment]::NewLine + "Open a fresh report by running the app again with -Force, then use the button on that page.") }
+        Write-Log -Message ("Rejected ack payload: " + $ackResult.Error + " (the report page shows its own status; nothing is marked as read)") -Level "WARN"
         return 1
     }
     $osInfoAck = Get-OsInfo
@@ -1316,8 +1390,7 @@ function Invoke-Ack {
     if ($rid -ne "") { $knownReportIds += $rid }
     $knownReportIds = @($knownReportIds | Where-Object { $_ -ne "" } | Select-Object -Unique)
     if ($knownReportIds -notcontains $ackResult.ReportId) {
-        Write-Log -Message ("Rejected ack payload: report id is not one of the reports recently issued on this PC (known: " + ($knownReportIds -join ", ") + ")") -Level "WARN"
-        if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "This report page is no longer known to the app (it was replaced by a newer report). Open a fresh report by running the app again with -Force, then use the button on that page.") }
+        Write-Log -Message ("Rejected ack payload: report id is not one of the reports recently issued on this PC (known: " + ($knownReportIds -join ", ") + "); the page was superseded by a newer report and its own banner still shows the marked state") -Level "WARN"
         return 1
     }
     $installedIds = @($kbListAck | ForEach-Object { $_.Id })
@@ -1336,12 +1409,7 @@ function Invoke-Ack {
         if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not save the acknowledgment." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $_.Exception.Message + [Environment]::NewLine + [Environment]::NewLine + "Details are in explainer.log. Try again from a fresh report (-Force).") }
         return 1
     }
-    Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }))
-    if ($newlyAcked.Count -gt 0) {
-        if (-not $NoPopups) { Show-InfoPopup -Message ("Marked as read: " + ($newlyAcked -join ", ") + "." + [Environment]::NewLine + [Environment]::NewLine + "These updates will not be reported again. You can close the report page.") }
-    } else {
-        if (-not $NoPopups) { Show-InfoPopup -Message ("This report was already marked as read. Nothing was left to do - you can close the report page.") }
-    }
+    Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }) + " - confirmed on the page itself (green banner)")
     return 0
 }
 
