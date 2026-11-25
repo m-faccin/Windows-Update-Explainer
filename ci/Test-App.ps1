@@ -286,6 +286,73 @@ Assert ($src -match [regex]::Escape('if ($exeItem.LastWriteTime -gt $StartedAt)'
 Assert ($src -match 'discarded the older copy from the previous install') "migration logs files it discards instead of overwriting"
 Assert ($src -match [regex]::Escape('User chose to keep')) "upgrade refusal path is honored"
 
+Write-Host "== 6j. Persistent install location + Installed-apps entry + update announcement =="
+Assert ($src -match '\$AppVersion = "2\.5\.0"') "app version bumped to 2.5.0"
+$dbMeta = (Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json).meta
+Assert ($dbMeta.latestAppVersion -eq "2.5.0") "feature DB announces the current app version (latestAppVersion)"
+Assert ($src -match [regex]::Escape('$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer"')) "per-user uninstall key path defined (Settings > Apps reads it)"
+Assert ($src -match 'function Register-UninstallEntry') "Apps-installed entry writer exists"
+Assert ($src -match 'function Clear-UninstallEntry') "Apps-installed entry remover exists"
+Assert ($src -match "Register-AckProtocol`n    Register-UninstallEntry") "registering the integration also registers the Apps-installed entry"
+Assert ($src -match [regex]::Escape('$recordedInstall = Get-InstallRecord')) "uninstall captures the install record before clearing it (stable copy removal)"
+Assert ($src -match [regex]::Escape('if (Clear-UninstallEntry) { $done += "Installed-apps entry" }')) "uninstall removes the Apps-installed entry"
+Assert ($src -match [regex]::Escape('$extraPath -ine $ScriptPath')) "uninstall also removes the recorded permanent copy when it differs from the launched one"
+Assert ($src -match 'function Test-UnstableAppDir') "unstable-folder detection exists"
+Assert ($src -match 'shell:Downloads') "the user Downloads folder is detected via the shell"
+Assert ($src -match 'function Install-StableCopy') "stable-copy installer exists"
+Assert ($src -match [regex]::Escape('Install-StableCopy -Path $ScriptPath -StableDir $WorkDir')) "every normal run installs itself permanently when launched from an unreliable folder"
+Assert ($src -match [regex]::Escape('$stablePath -ne "" -and $stablePath -ne $ScriptPath')) "the script path is re-pointed at the permanent copy before anything registers"
+Assert ($src -match 'appUpdateAvailable') "the DB app-version announcement is evaluated"
+Assert ($src -match [regex]::Escape('($pendingKbIds.Count -gt 0) -or $appUpdateAvailable')) "a known-newer app version opens the report even when nothing is pending"
+
+$dlDir = Join-Path $TestDir ("dl-" + [guid]::NewGuid().ToString("N"))
+$homeDir = Join-Path $TestDir ("home-" + [guid]::NewGuid().ToString("N"))
+$keepDir = Join-Path $TestDir ("keep-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $dlDir | Out-Null
+New-Item -ItemType Directory -Path $homeDir | Out-Null
+New-Item -ItemType Directory -Path $keepDir | Out-Null
+Assert (Test-UnstableAppDir -Dir $dlDir -UnstableDirs @($dlDir)) "a folder under the declared unstable dirs is flagged"
+Assert (-not (Test-UnstableAppDir -Dir $keepDir -UnstableDirs @($dlDir))) "a folder outside the unstable dirs is not flagged"
+Assert (-not (Test-UnstableAppDir -Dir "" -UnstableDirs @($dlDir))) "an empty folder is not flagged"
+Assert (-not (Test-UnstableAppDir -Dir $null -UnstableDirs @())) "no unstable dirs means nothing is flagged"
+
+$dlExe = Join-Path $dlDir "Windows-Update-Explainer.exe"
+Set-Content -Path $dlExe -Value "fake exe" -Encoding UTF8
+$stableExe = Install-StableCopy -Path $dlExe -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stableExe -eq (Join-Path $homeDir "Windows-Update-Explainer.exe")) "an EXE from an unstable folder is copied into the stable folder"
+Assert (Test-Path $stableExe) "the permanent EXE copy exists on disk"
+$older = Get-Date
+$older = $older.AddYears(-1)
+(Get-Item -Path $stableExe).LastWriteTimeUtc = $older
+Set-Content -Path $dlExe -Value "newer fake exe" -Encoding UTF8
+$stableExe2 = Install-StableCopy -Path $dlExe -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stableExe2 -eq $stableExe -and (Get-Content -Raw -Path $stableExe) -match "newer") "a newer launched EXE replaces the permanent copy"
+Set-Content -Path $dlExe -Value "older fake exe" -Encoding UTF8
+(Get-Item -Path $dlExe).LastWriteTimeUtc = $older
+$stableExe3 = Install-StableCopy -Path $dlExe -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stableExe3 -eq $stableExe -and (Get-Content -Raw -Path $stableExe) -match "newer") "an older launched EXE never downgrades the permanent copy"
+Assert ((Install-StableCopy -Path (Join-Path $keepDir "Windows-Update-Explainer.exe") -StableDir $homeDir -UnstableDirs @($dlDir)) -eq (Join-Path $keepDir "Windows-Update-Explainer.exe")) "a launch from a reliable folder is left where it is"
+$dlPs1 = Join-Path $dlDir "Update-Explainer.ps1"
+Set-Content -Path $dlPs1 -Value "fake ps1" -Encoding UTF8
+foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) { Set-Content -Path (Join-Path $dlDir $n) -Value ("fake " + $n) -Encoding UTF8 }
+$stablePs1 = Install-StableCopy -Path $dlPs1 -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stablePs1 -eq (Join-Path $homeDir "Update-Explainer.ps1")) "a folder distribution from an unstable folder is copied into the stable folder"
+Assert ((Test-Path (Join-Path $homeDir "Update-Explainer.bat")) -and (Test-Path (Join-Path $homeDir "features.json"))) "the launcher and DB files are copied along with the script"
+Assert ((Install-StableCopy -Path $dlPs1 -StableDir $dlDir -UnstableDirs @($dlDir)) -eq $dlPs1) "the stable dir being the launched dir is a no-op (no self-copy)"
+
+if ($PSVersionTable.Platform -eq "Win32NT") {
+    Register-UninstallEntry -AppPath $stableExe
+    $entry = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer" -ErrorAction SilentlyContinue
+    Assert ($null -ne $entry -and $entry.DisplayName -eq "Windows Update Explainer" -and $entry.DisplayVersion -eq "2.5.0") "Apps-installed entry roundtrip via HKCU"
+    Assert ($entry.UninstallString -eq ('"' + $stableExe + '" -Uninstall')) "the Settings uninstall button runs the app with -Uninstall"
+    Assert ((Clear-UninstallEntry)) "the Apps-installed entry is removed"
+    Assert ($null -eq (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer" -ErrorAction SilentlyContinue)) "the uninstall key is gone after clear"
+} else {
+    Assert (-not (Test-RegistryProvider)) "registry helpers are safe no-ops off Windows (covered by the windows-latest job)"
+    [void](Register-UninstallEntry -AppPath 'C:\fake\Windows-Update-Explainer.exe')
+    Assert (-not (Clear-UninstallEntry)) "clearing a missing entry reports nothing removed"
+}
+
 Write-Host "== 6e1. KB detection from Windows Update history + Get-HotFix =="
 $histList = @(
     [pscustomobject]@{ Id = "KB5000001"; InstalledOn = "2026-10-01" }
