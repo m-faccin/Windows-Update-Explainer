@@ -17,6 +17,7 @@ $DbPath = Join-Path $RepoRoot "db" "features.json"
 $DocsDbPath = Join-Path $RepoRoot "docs" "features.json"
 $AppDbPath = Join-Path $RepoRoot "app" "features.json"
 $RssUrl = "https://thewincentral.com/feed/"
+$MsReleaseInfoUrl = "https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information"
 
 if (-not $env:LLM_API_KEY) { $env:LLM_API_KEY = $env:MISTRAL_API_KEY }
 if (-not $env:LLM_API_KEY) { throw "Environment variable LLM_API_KEY is not set; add it as a repository secret (LLM_API_KEY, or MISTRAL_API_KEY as a fallback name)" }
@@ -79,6 +80,28 @@ function Get-StableKbArticles {
                 $map[$kb] = [string]$item.link
             }
         }
+    }
+    return $map
+}
+
+function Get-MicrosoftRecentKbArticles {
+    param([int]$DaysBack = 120)
+    $map = [ordered]@{}
+    try {
+        $html = (Invoke-WebRequest -Uri $MsReleaseInfoUrl -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop).Content
+        $cutoff = (Get-Date).AddDays(-$DaysBack)
+        foreach ($row in [regex]::Matches($html, '<tr.*?</tr>', 'Singleline')) {
+            $d = [regex]::Match($row.Value, '\d{4}-\d{2}-\d{2}')
+            $k = [regex]::Match($row.Value, 'KB\d{6,8}')
+            if (-not ($d.Success -and $k.Success)) { continue }
+            $date = [datetime]$d.Value
+            if ($date -lt $cutoff) { continue }
+            $kb = $k.Value.ToUpperInvariant()
+            if (-not $map.Contains($kb)) { $map[$kb] = ("https://support.microsoft.com/help/" + $kb) }
+        }
+        Write-Host ("Microsoft release health scan: " + $map.Count + " KB(s) with an availability date in the last " + $DaysBack + " days")
+    } catch {
+        Write-Warning ("Could not scan Microsoft release health (" + $_.Exception.Message + "); continuing with the WinCentral RSS only")
     }
     return $map
 }
@@ -200,6 +223,10 @@ function Merge-KbPayload {
 $db = Get-Content -Raw -Path $DbPath -Encoding UTF8 | ConvertFrom-Json
 $seen = Get-AllCardIds -Db $db
 $articles = Get-StableKbArticles
+$msArticles = Get-MicrosoftRecentKbArticles
+foreach ($kb in $msArticles.Keys) {
+    if (-not $articles.Contains($kb)) { $articles[$kb] = $msArticles[$kb] }
+}
 $explicitKbs = @()
 if ($KbsCsv.Trim() -ne "") {
     $explicitKbs = @($KbsCsv -split '[,;\s]+' | Where-Object { $_ -match '^KB\d{6,8}$' } | ForEach-Object { $_.ToUpperInvariant() } | Select-Object -Unique)
@@ -214,7 +241,7 @@ foreach ($kb in $articles.Keys) {
 }
 $newKbs = @($newKbs | Sort-Object -Descending)
 if ($explicitKbs.Count -eq 0) { $newKbs = @($newKbs | Select-Object -First $MaxKbsPerRun) }
-Write-Host ("Discovered " + $articles.Count + " stable-channel KB article(s) in RSS; " + $newKbs.Count + " not yet curated: " + ($newKbs -join ", "))
+Write-Host ("Discovered " + $articles.Count + " KB article(s) (" + $msArticles.Count + " from Microsoft release health, the rest from the WinCentral RSS); " + $newKbs.Count + " not yet curated: " + ($newKbs -join ", "))
 if ($newKbs.Count -eq 0) {
     Write-Host "Nothing new to curate; exiting without changes"
     exit 0
