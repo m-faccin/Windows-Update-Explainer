@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [int]$MaxKbsPerRun = 8
+    [int]$MaxKbsPerRun = 8,
+    [string]$KbsCsv = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,11 +18,13 @@ $DocsDbPath = Join-Path $RepoRoot "docs" "features.json"
 $AppDbPath = Join-Path $RepoRoot "app" "features.json"
 $RssUrl = "https://thewincentral.com/feed/"
 
-if (-not $env:LLM_API_KEY) { throw "Environment variable LLM_API_KEY is not set; add it as a repository secret" }
+if (-not $env:LLM_API_KEY) { $env:LLM_API_KEY = $env:MISTRAL_API_KEY }
+if (-not $env:LLM_API_KEY) { throw "Environment variable LLM_API_KEY is not set; add it as a repository secret (LLM_API_KEY, or MISTRAL_API_KEY as a fallback name)" }
 $LlmBaseUrl = $env:LLM_BASE_URL
-if (-not $LlmBaseUrl) { $LlmBaseUrl = "https://api.openai.com/v1" }
+if (-not $LlmBaseUrl) { $LlmBaseUrl = "https://api.mistral.ai/v1" }
 $LlmModel = $env:LLM_MODEL
-if (-not $LlmModel) { $LlmModel = "gpt-4o-mini" }
+if (-not $LlmModel) { $LlmModel = "mistral-small-latest" }
+Write-Host ("LLM endpoint: " + $LlmBaseUrl + " | model: " + $LlmModel)
 
 function ConvertTo-SafeArray {
     param($Value)
@@ -197,11 +200,20 @@ function Merge-KbPayload {
 $db = Get-Content -Raw -Path $DbPath -Encoding UTF8 | ConvertFrom-Json
 $seen = Get-AllCardIds -Db $db
 $articles = Get-StableKbArticles
+$explicitKbs = @()
+if ($KbsCsv.Trim() -ne "") {
+    $explicitKbs = @($KbsCsv -split '[,;\s]+' | Where-Object { $_ -match '^KB\d{6,8}$' } | ForEach-Object { $_.ToUpperInvariant() } | Select-Object -Unique)
+    foreach ($kb in $explicitKbs) {
+        if (-not $articles.Contains($kb)) { $articles[$kb] = ("https://support.microsoft.com/help/" + $kb) }
+    }
+    Write-Host ("Explicit KB list: " + ($explicitKbs -join ", ") + " (KBs without a WinCentral article use their Microsoft KB page as the source)")
+}
 $newKbs = @()
 foreach ($kb in $articles.Keys) {
     if (-not $db.updates.PSObject.Properties[$kb]) { $newKbs += $kb }
 }
-$newKbs = @($newKbs | Sort-Object -Descending | Select-Object -First $MaxKbsPerRun)
+$newKbs = @($newKbs | Sort-Object -Descending)
+if ($explicitKbs.Count -eq 0) { $newKbs = @($newKbs | Select-Object -First $MaxKbsPerRun) }
 Write-Host ("Discovered " + $articles.Count + " stable-channel KB article(s) in RSS; " + $newKbs.Count + " not yet curated: " + ($newKbs -join ", "))
 if ($newKbs.Count -eq 0) {
     Write-Host "Nothing new to curate; exiting without changes"
