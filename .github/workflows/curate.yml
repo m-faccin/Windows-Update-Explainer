@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '0 14 * * *'
   workflow_dispatch:
+    inputs:
+      kbs:
+        description: 'Comma-separated KB ids to curate now (e.g. KB5135385); KBs without a WinCentral article are curated from their Microsoft KB page'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -17,7 +22,7 @@ jobs:
 
       - name: Run curation pipeline (pwsh 7 is preinstalled on ubuntu-latest)
         env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.MISTRAL_API_KEY }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
-        run: pwsh -NoProfile -File ./ci/CI-Curate.ps1
+        run: pwsh -NoProfile -File ./ci/CI-Curate.ps1 -KbsCsv "${{ inputs.kbs }}"
