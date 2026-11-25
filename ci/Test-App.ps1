@@ -176,7 +176,9 @@ Assert ($html -match 'Closing it before 30 seconds leaves the update waiting for
 Assert ($html -match 'aria-live="polite"') "ack status is aria-live"
 Assert ($html -match 'id="cfgmode"') "in-page mode selector present (changeable at any point)"
 Assert ($html -match '<option value="auto" selected>') "current mode preselected in the selector"
-Assert ($html -match "wue-ack://config\?mode=") "in-page control persists mode via wue-ack://config"
+Assert ($html -match [regex]::Escape("var u = 'wue-ack://config/' + rid + '?mode=' + sel.value + '&secs=' + num.value;")) "in-page control persists mode via wue-ack://config/<report-id>"
+Assert ($html -match 'data-report-id="0123456789ab"') "ack bar carries the report id for the config payload"
+Assert ($html -match [regex]::Escape("if (!rid) { st.textContent = 'Could not save: this page is missing its report id.")) "a page without a report id cannot save config"
 Assert ($html -notmatch "var url = '") "no server-generated code inside the ack script (fully static, CSP-hashable)"
 $scriptMatch = [regex]::Match($html, '(?s)<script>(.*?)</script>')
 Assert ($scriptMatch.Success) "inline ack script present when updates are pending"
@@ -227,15 +229,20 @@ $a3 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB1,<scrip
 Assert (-not $a3.Ok) "kbs with markup rejected"
 $a4 = ConvertFrom-AckPayload -Payload ('wue-ack://ack/0123456789ab?kbs=' + (1..51 | ForEach-Object { "KB$_" }) -join ",")
 Assert (-not $a4.Ok) "more than 50 KBs rejected"
-$c1 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual&secs=30'
-Assert ($c1.Ok -and $c1.Mode -eq "manual" -and $c1.Seconds -eq 30) "valid config payload (mode+secs)"
-$c2 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual'
+$c1 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=manual&secs=30'
+Assert ($c1.Ok -and $c1.Mode -eq "manual" -and $c1.Seconds -eq 30 -and $c1.ReportId -eq "0123456789ab") "valid config payload (mode+secs, report id parsed)"
+$c2 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=manual'
 Assert ($c2.Ok -and $c2.Mode -eq "manual" -and $c2.Seconds -eq -1) "config payload with mode only"
-$c3 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=5'
+$c3 = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?secs=5'
 Assert ($c3.Ok -and $c3.Mode -eq "" -and $c3.Seconds -eq 5) "config payload with secs only"
-Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?secs=9999').Ok) "secs above 3600 rejected"
-Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=evil').Ok) "invalid mode rejected"
-Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?x=1').Ok) "unknown parameter rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?secs=9999').Ok) "secs above 3600 rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=evil').Ok) "invalid mode rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?x=1').Ok) "unknown parameter rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config?mode=manual&secs=30').Ok) "config payload without a report id is rejected (foreign-source protection)"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/zzzz?mode=manual').Ok) "non-hex report id rejected"
+Assert (-not (ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab').Ok) "config payload without any parameter is rejected"
+Assert ($src -match [regex]::Escape('if ($knownCfgIds -notcontains $cfgRes.ReportId)')) "the handler binds config payloads to recently issued report ids"
+Assert ($src -match [regex]::Escape('the ack settings are unchanged')) "a rejected config payload logs that nothing was changed"
 $cfgDefault = Read-Config
 Assert ($cfgDefault.ackMode -eq "auto" -and $cfgDefault.ackSeconds -eq 30) "Read-Config defaults to auto/30 when no file"
 Write-Config -Config ([pscustomobject]@{ ackMode = "manual"; ackSeconds = 45 })
@@ -285,6 +292,73 @@ Assert ($src -match [regex]::Escape('if (-not (Test-SafeAppPath -Path $Path))'))
 Assert ($src -match [regex]::Escape('if ($exeItem.LastWriteTime -gt $StartedAt)')) "the uninstall self-delete skips a freshly re-downloaded EXE (race guard)"
 Assert ($src -match 'discarded the older copy from the previous install') "migration logs files it discards instead of overwriting"
 Assert ($src -match [regex]::Escape('User chose to keep')) "upgrade refusal path is honored"
+
+Write-Host "== 6j. Persistent install location + Installed-apps entry + update announcement =="
+Assert ($src -match '\$AppVersion = "2\.5\.0"') "app version bumped to 2.5.0"
+$dbMeta = (Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json).meta
+Assert ($dbMeta.latestAppVersion -eq "2.5.0") "feature DB announces the current app version (latestAppVersion)"
+Assert ($src -match [regex]::Escape('$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer"')) "per-user uninstall key path defined (Settings > Apps reads it)"
+Assert ($src -match 'function Register-UninstallEntry') "Apps-installed entry writer exists"
+Assert ($src -match 'function Clear-UninstallEntry') "Apps-installed entry remover exists"
+Assert ($src -match "Register-AckProtocol\r?\n\s*Register-UninstallEntry") "registering the integration also registers the Apps-installed entry"
+Assert ($src -match [regex]::Escape('$recordedInstall = Get-InstallRecord')) "uninstall captures the install record before clearing it (stable copy removal)"
+Assert ($src -match [regex]::Escape('if (Clear-UninstallEntry) { $done += "Installed-apps entry" }')) "uninstall removes the Apps-installed entry"
+Assert ($src -match [regex]::Escape('$extraPath -ine $ScriptPath')) "uninstall also removes the recorded permanent copy when it differs from the launched one"
+Assert ($src -match 'function Test-UnstableAppDir') "unstable-folder detection exists"
+Assert ($src -match 'shell:Downloads') "the user Downloads folder is detected via the shell"
+Assert ($src -match 'function Install-StableCopy') "stable-copy installer exists"
+Assert ($src -match [regex]::Escape('Install-StableCopy -Path $ScriptPath -StableDir $WorkDir')) "every normal run installs itself permanently when launched from an unreliable folder"
+Assert ($src -match [regex]::Escape('$stablePath -ne "" -and $stablePath -ne $ScriptPath')) "the script path is re-pointed at the permanent copy before anything registers"
+Assert ($src -match 'appUpdateAvailable') "the DB app-version announcement is evaluated"
+Assert ($src -match [regex]::Escape('($pendingKbIds.Count -gt 0) -or $appUpdateAvailable')) "a known-newer app version opens the report even when nothing is pending"
+
+$dlDir = Join-Path $TestDir ("dl-" + [guid]::NewGuid().ToString("N"))
+$homeDir = Join-Path $TestDir ("home-" + [guid]::NewGuid().ToString("N"))
+$keepDir = Join-Path $TestDir ("keep-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $dlDir | Out-Null
+New-Item -ItemType Directory -Path $homeDir | Out-Null
+New-Item -ItemType Directory -Path $keepDir | Out-Null
+Assert (Test-UnstableAppDir -Dir $dlDir -UnstableDirs @($dlDir)) "a folder under the declared unstable dirs is flagged"
+Assert (-not (Test-UnstableAppDir -Dir $keepDir -UnstableDirs @($dlDir))) "a folder outside the unstable dirs is not flagged"
+Assert (-not (Test-UnstableAppDir -Dir "" -UnstableDirs @($dlDir))) "an empty folder is not flagged"
+Assert (-not (Test-UnstableAppDir -Dir $null -UnstableDirs @())) "no unstable dirs means nothing is flagged"
+
+$dlExe = Join-Path $dlDir "Windows-Update-Explainer.exe"
+Set-Content -Path $dlExe -Value "fake exe" -Encoding UTF8
+$stableExe = Install-StableCopy -Path $dlExe -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stableExe -eq (Join-Path $homeDir "Windows-Update-Explainer.exe")) "an EXE from an unstable folder is copied into the stable folder"
+Assert (Test-Path $stableExe) "the permanent EXE copy exists on disk"
+$older = Get-Date
+$older = $older.AddYears(-1)
+(Get-Item -Path $stableExe).LastWriteTimeUtc = $older
+Set-Content -Path $dlExe -Value "newer fake exe" -Encoding UTF8
+$stableExe2 = Install-StableCopy -Path $dlExe -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stableExe2 -eq $stableExe -and (Get-Content -Raw -Path $stableExe) -match "newer") "a newer launched EXE replaces the permanent copy"
+Set-Content -Path $dlExe -Value "older fake exe" -Encoding UTF8
+(Get-Item -Path $dlExe).LastWriteTimeUtc = $older
+$stableExe3 = Install-StableCopy -Path $dlExe -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stableExe3 -eq $stableExe -and (Get-Content -Raw -Path $stableExe) -match "newer") "an older launched EXE never downgrades the permanent copy"
+Assert ((Install-StableCopy -Path (Join-Path $keepDir "Windows-Update-Explainer.exe") -StableDir $homeDir -UnstableDirs @($dlDir)) -eq (Join-Path $keepDir "Windows-Update-Explainer.exe")) "a launch from a reliable folder is left where it is"
+$dlPs1 = Join-Path $dlDir "Update-Explainer.ps1"
+Set-Content -Path $dlPs1 -Value "fake ps1" -Encoding UTF8
+foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) { Set-Content -Path (Join-Path $dlDir $n) -Value ("fake " + $n) -Encoding UTF8 }
+$stablePs1 = Install-StableCopy -Path $dlPs1 -StableDir $homeDir -UnstableDirs @($dlDir)
+Assert ($stablePs1 -eq (Join-Path $homeDir "Update-Explainer.ps1")) "a folder distribution from an unstable folder is copied into the stable folder"
+Assert ((Test-Path (Join-Path $homeDir "Update-Explainer.bat")) -and (Test-Path (Join-Path $homeDir "features.json"))) "the launcher and DB files are copied along with the script"
+Assert ((Install-StableCopy -Path $dlPs1 -StableDir $dlDir -UnstableDirs @($dlDir)) -eq $dlPs1) "the stable dir being the launched dir is a no-op (no self-copy)"
+
+if ($PSVersionTable.Platform -eq "Win32NT") {
+    Register-UninstallEntry -AppPath $stableExe
+    $entry = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer" -ErrorAction SilentlyContinue
+    Assert ($null -ne $entry -and $entry.DisplayName -eq "Windows Update Explainer" -and $entry.DisplayVersion -eq "2.5.0") "Apps-installed entry roundtrip via HKCU"
+    Assert ($entry.UninstallString -eq ('"' + $stableExe + '" -Uninstall')) "the Settings uninstall button runs the app with -Uninstall"
+    Assert ((Clear-UninstallEntry)) "the Apps-installed entry is removed"
+    Assert ($null -eq (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer" -ErrorAction SilentlyContinue)) "the uninstall key is gone after clear"
+} else {
+    Assert (-not (Test-RegistryProvider)) "registry helpers are safe no-ops off Windows (covered by the windows-latest job)"
+    [void](Register-UninstallEntry -AppPath 'C:\fake\Windows-Update-Explainer.exe')
+    Assert (-not (Clear-UninstallEntry)) "clearing a missing entry reports nothing removed"
+}
 
 Write-Host "== 6e1. KB detection from Windows Update history + Get-HotFix =="
 $histList = @(
@@ -336,6 +410,19 @@ if ($PSVersionTable.Platform -eq "Win32NT") {
     Assert ($rcRecent -eq 0) "ack accepted for any of the recently issued report ids (concurrent/double launch)"
     $rcOld = Invoke-Ack -Payload 'wue-ack://ack/111122223333?kbs=KB5127648' -NoPopups
     Assert ($rcOld -eq 1) "ack with a report id outside the recent list is rejected"
+    Write-Config -Config ([pscustomobject]@{ ackMode = "auto"; ackSeconds = 30 })
+    $rcCfgGood = Invoke-Ack -Payload 'wue-ack://config/aaaabbbbcccc?mode=manual&secs=45' -NoPopups
+    Assert ($rcCfgGood -eq 0) "config payload accepted when the report id is in the recent list"
+    $cfgAfter = Read-Config
+    Assert ($cfgAfter.ackMode -eq "manual" -and $cfgAfter.ackSeconds -eq 45) "config payload from a valid report page changes the ack settings"
+    $rcCfgBad = Invoke-Ack -Payload 'wue-ack://config/111122223333?mode=auto&secs=3' -NoPopups
+    Assert ($rcCfgBad -eq 1) "config payload with a foreign report id (e.g. from a malicious page) is rejected"
+    $cfgAfterBad = Read-Config
+    Assert ($cfgAfterBad.ackMode -eq "manual" -and $cfgAfterBad.ackSeconds -eq 45) "a rejected config payload leaves the ack settings unchanged"
+    $rcCfgNoId = Invoke-Ack -Payload 'wue-ack://config?mode=auto&secs=3' -NoPopups
+    Assert ($rcCfgNoId -eq 1) "legacy config payload without a report id is rejected"
+    $rcDataOnly = Invoke-Ack -Payload 'wue-ack://config/0123456789ab?mode=auto&secs=30' -NoPopups
+    Assert ($rcDataOnly -eq 0) "config payload accepted for the current report id (lastReportId)"
     Assert ($src -match '\[switch\]\$NoPopups') "programmatic ack callers can suppress the feedback popups"
     Assert (-not (Test-Path ($StatePath + ".tmp"))) "atomic state write leaves no temp file behind"
     $stateAfter = Get-Content -Raw -Path $StatePath -Encoding UTF8 | ConvertFrom-Json

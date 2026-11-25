@@ -10,12 +10,13 @@ param(
     [switch]$Uninstall
 )
 
-$AppVersion = "2.4.0"
+$AppVersion = "2.5.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
 $StartupTaskName = "Windows Update Explainer"
 $InstallRegPath = "HKCU:\Software\Windows-Update-Explainer"
+$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer"
 # __EMBEDDED_DB_MARKER__: packaging/Build-Exe.ps1 replaces the next line with the base64 of app/features.json
 $EmbeddedDbBase64 = ""
 
@@ -377,12 +378,14 @@ function Write-Config {
 function ConvertFrom-ConfigPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://config\?(.+)$') {
-        return [pscustomobject]@{ Ok = $false; Error = "not a wue-ack://config?... payload"; Mode = ""; Seconds = -1 }
+    if ($p -notmatch '^wue-ack://config/([a-f0-9]{8,64})(\?(.+))?$') {
+        return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://config/<report-id>?..."; Mode = ""; Seconds = -1; ReportId = "" }
     }
-    $pairs = $Matches[1] -split "&"
+    $reportId = $Matches[1]
+    $pairs = @()
+    if ($Matches[2]) { $pairs = $Matches[3] -split "&" }
     if ($pairs.Count -lt 1 -or $pairs.Count -gt 2) {
-        return [pscustomobject]@{ Ok = $false; Error = "config query must have 1-2 parameters"; Mode = ""; Seconds = -1 }
+        return [pscustomobject]@{ Ok = $false; Error = "config query must have 1-2 parameters"; Mode = ""; Seconds = -1; ReportId = $reportId }
     }
     $mode = ""
     $secs = -1
@@ -393,16 +396,16 @@ function ConvertFrom-ConfigPayload {
             $secs = 0
             try { $secs = [int]$Matches[1] } catch { $secs = -1 }
         } else {
-            return [pscustomobject]@{ Ok = $false; Error = ("bad query parameter '" + $pair + "'"); Mode = ""; Seconds = -1 }
+            return [pscustomobject]@{ Ok = $false; Error = ("bad query parameter '" + $pair + "'"); Mode = ""; Seconds = -1; ReportId = $reportId }
         }
     }
     if ($mode -eq "" -and $secs -lt 0) {
-        return [pscustomobject]@{ Ok = $false; Error = "config query is empty"; Mode = ""; Seconds = -1 }
+        return [pscustomobject]@{ Ok = $false; Error = "config query is empty"; Mode = ""; Seconds = -1; ReportId = $reportId }
     }
     if ($secs -ge 0 -and ($secs -lt 3 -or $secs -gt 3600)) {
-        return [pscustomobject]@{ Ok = $false; Error = "secs must be 3-3600"; Mode = ""; Seconds = -1 }
+        return [pscustomobject]@{ Ok = $false; Error = "secs must be 3-3600"; Mode = ""; Seconds = -1; ReportId = $reportId }
     }
-    return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs }
+    return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs; ReportId = $reportId }
 }
 
 function Test-RemoteDb {
@@ -699,7 +702,9 @@ $AckScript = @'
   }
   if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack(); }); }
   function saveCfg() {
-    var u = 'wue-ack://config?mode=' + sel.value + '&secs=' + num.value;
+    var rid = bar.getAttribute('data-report-id');
+    if (!rid) { st.textContent = 'Could not save: this page is missing its report id. Open a fresh report and change the mode there.'; return; }
+    var u = 'wue-ack://config/' + rid + '?mode=' + sel.value + '&secs=' + num.value;
     st.textContent = 'Saved: future reports will use "' + sel.value + '" mode' + (sel.value === 'auto' ? ' (' + num.value + ' s)' : '') + '.';
     try { window.location.href = u; } catch (e) {}
   }
@@ -995,7 +1000,7 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
         $selAuto = ""
         $selManual = ""
         if ($ackModeSafe -eq "manual") { $selManual = " selected" } else { $selAuto = " selected" }
-        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '">'))
+        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '" data-report-id="' + $ReportId + '">'))
         [void]$sb.AppendLine(('<span id="acktext">' + (Esc $ackText) + '</span>'))
         [void]$sb.AppendLine(('<a id="ackbtn" class="btn" href="' + $ackUrl + '">I''ve read this - mark as read</a>'))
         [void]$sb.AppendLine('<span id="ackstatus" aria-live="polite"></span>')
@@ -1050,6 +1055,7 @@ function Register-Integration {
     param([string]$TaskName)
     Register-StartupTask -TaskName $TaskName
     Register-AckProtocol
+    Register-UninstallEntry
 }
 
 function Test-RegistryProvider {
@@ -1087,6 +1093,107 @@ function Clear-InstallRecord {
     } catch {
         Write-Log -Message ("Could not remove the install record: " + $_.Exception.Message) -Level "WARN"
     }
+}
+
+function Get-UnstableAppDirs {
+    $dirs = @()
+    $downloads = ""
+    try {
+        $downloads = [string](New-Object -ComObject Shell.Application).NameSpace("shell:Downloads").Self.Path
+    } catch { }
+    if ([string]::IsNullOrWhiteSpace($downloads) -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $downloads = Join-Path $env:USERPROFILE "Downloads"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($downloads)) { $dirs += $downloads }
+    if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $dirs += $env:TEMP }
+    return @($dirs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+}
+
+function Test-UnstableAppDir {
+    param([string]$Dir, $UnstableDirs = $null)
+    if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
+    if ($null -eq $UnstableDirs) { $UnstableDirs = Get-UnstableAppDirs }
+    foreach ($d in @($UnstableDirs)) {
+        $dd = ([string]$d).TrimEnd('\\')
+        if ($dd -ne "" -and ($Dir -ieq $dd -or $Dir.StartsWith($dd + '\', [StringComparison]::OrdinalIgnoreCase))) { return $true }
+    }
+    return $false
+}
+
+function Install-StableCopy {
+    param([string]$Path, [string]$StableDir, $UnstableDirs = $null)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return $Path }
+    if ([string]::IsNullOrWhiteSpace($StableDir)) { return $Path }
+    $srcDir = Split-Path -Parent $Path
+    if (-not (Test-UnstableAppDir -Dir $srcDir -UnstableDirs $UnstableDirs)) { return $Path }
+    if ($srcDir.TrimEnd('\\') -ieq $StableDir.TrimEnd('\\')) { return $Path }
+    $isExe = $Path.ToLowerInvariant().EndsWith(".exe")
+    $isPs1 = $Path.ToLowerInvariant().EndsWith(".ps1")
+    if (-not $isExe -and -not $isPs1) { return $Path }
+    $target = Join-Path $StableDir $(if ($isExe) { "Windows-Update-Explainer.exe" } else { "Update-Explainer.ps1" })
+    try {
+        New-Item -ItemType Directory -Path $StableDir -Force | Out-Null
+        $replace = $true
+        if (Test-Path $target) {
+            $srcStamp = (Get-Item -Path $Path -ErrorAction Stop).LastWriteTimeUtc
+            $dstStamp = (Get-Item -Path $target -ErrorAction Stop).LastWriteTimeUtc
+            if ($dstStamp -ge $srcStamp) { $replace = $false }
+        }
+        if ($replace) {
+            Copy-Item -Path $Path -Destination $target -Force -ErrorAction Stop
+            if ($isPs1) {
+                foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+                    $c = Join-Path $srcDir $n
+                    if (Test-Path $c) {
+                        try { Copy-Item -Path $c -Destination (Join-Path $StableDir $n) -Force -ErrorAction Stop } catch { Write-Log -Message ("Could not copy " + $n + " to the permanent location: " + $_.Exception.Message) -Level "WARN" }
+                    }
+                }
+            }
+        }
+        return $target
+    } catch {
+        Write-Log -Message ("Could not install the app to the permanent location '" + $target + "': " + $_.Exception.Message + "; keeping the current location") -Level "WARN"
+        return $Path
+    }
+}
+
+function Register-UninstallEntry {
+    param([string]$AppPath = "")
+    if (-not (Test-RegistryProvider)) { return }
+    if ([string]::IsNullOrWhiteSpace($AppPath)) { $AppPath = [string]$ScriptPath }
+    if ([string]::IsNullOrWhiteSpace($AppPath)) { return }
+    try {
+        New-Item -Path $UninstallRegPath -Force | Out-Null
+        Set-ItemProperty -Path $UninstallRegPath -Name "DisplayName" -Value "Windows Update Explainer" -ErrorAction Stop
+        Set-ItemProperty -Path $UninstallRegPath -Name "DisplayVersion" -Value $AppVersion -ErrorAction Stop
+        Set-ItemProperty -Path $UninstallRegPath -Name "DisplayIcon" -Value $AppPath -ErrorAction Stop
+        Set-ItemProperty -Path $UninstallRegPath -Name "InstallLocation" -Value (Split-Path -Parent $AppPath) -ErrorAction Stop
+        $un = ""
+        if ($AppPath.ToLowerInvariant().EndsWith(".exe")) {
+            $un = '"' + $AppPath + '" -Uninstall'
+        } else {
+            $un = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $AppPath + '" -Uninstall'
+        }
+        Set-ItemProperty -Path $UninstallRegPath -Name "UninstallString" -Value $un -ErrorAction Stop
+        Set-ItemProperty -Path $UninstallRegPath -Name "NoModify" -Value 1 -Type DWord -ErrorAction Stop
+        Set-ItemProperty -Path $UninstallRegPath -Name "NoRepair" -Value 1 -Type DWord -ErrorAction Stop
+        Write-Log -Message ("Registered the Apps-installed entry (uninstall via Settings > Apps): " + $un)
+    } catch {
+        Write-Log -Message ("Could not save the Apps-installed entry: " + $_.Exception.Message) -Level "WARN"
+    }
+}
+
+function Clear-UninstallEntry {
+    if (-not (Test-RegistryProvider)) { return $false }
+    try {
+        if (Test-Path $UninstallRegPath) {
+            Remove-Item -Path $UninstallRegPath -Force -ErrorAction Stop
+            return $true
+        }
+    } catch {
+        Write-Log -Message ("Could not remove the Apps-installed entry: " + $_.Exception.Message) -Level "WARN"
+    }
+    return $false
 }
 
 function Get-RegisteredTaskPath {
@@ -1295,6 +1402,7 @@ function Remove-AppFiles {
 function Invoke-Uninstall {
     $uninstallStartedAt = Get-Date
     $done = @()
+    $recordedInstall = Get-InstallRecord
     try {
         Unregister-ScheduledTask -TaskName $StartupTaskName -Confirm:$false -ErrorAction Stop
         $done += ("logon task '" + $StartupTaskName + "'")
@@ -1311,6 +1419,7 @@ function Invoke-Uninstall {
     }
     Clear-InstallRecord
     $done += "install record"
+    if (Clear-UninstallEntry) { $done += "Installed-apps entry" }
     foreach ($f in @($ReportPath, $StatePath, $ConfigPath, $RemoteDbCachePath)) {
         try {
             if (Test-Path $f) {
@@ -1323,7 +1432,16 @@ function Invoke-Uninstall {
     }
     Write-Log -Message ("Uninstalled: " + $done -join "; ")
     $appRemoved = Remove-AppFiles -Path $ScriptPath -StartedAt $uninstallStartedAt
-    if ($appRemoved.Count -gt 0) {
+    $extraPath = ""
+    if ($recordedInstall -and -not [string]::IsNullOrWhiteSpace($recordedInstall.AppPath)) { $extraPath = [string]$recordedInstall.AppPath }
+    if ($extraPath -ne "" -and $extraPath -ine $ScriptPath) {
+        $extraRemoved = Remove-AppFiles -Path $extraPath -StartedAt $uninstallStartedAt
+        if (@($extraRemoved).Count -gt 0) {
+            Write-Log -Message ("App files removed from the permanent location as well: " + ($extraRemoved -join ", "))
+            $appRemoved = @($appRemoved) + @($extraRemoved)
+        }
+    }
+    if (@($appRemoved).Count -gt 0) {
         Write-Log -Message ("App files removed: " + ($appRemoved -join ", "))
     }
     try {
@@ -1345,6 +1463,17 @@ $StatePath = Join-Path $WorkDir "state.json"
 $ConfigPath = Join-Path $WorkDir "config.json"
 $LogPath = Join-Path $WorkDir "explainer.log"
 $ReportPath = Join-Path $WorkDir "report.html"
+$stabilizedTo = ""
+if (-not $Uninstall -and $Ack -eq "") {
+    $stablePath = Install-StableCopy -Path $ScriptPath -StableDir $WorkDir
+    if ($stablePath -ne "" -and $stablePath -ne $ScriptPath) {
+        $stabilizedTo = $stablePath
+        $ScriptPath = $stablePath
+        $ScriptDir = Split-Path -Parent $ScriptPath
+        $BundledDbPath = Join-Path $ScriptDir "features.json"
+        Write-Log -Message ("App installed permanently at '" + $ScriptPath + "' (it was launched from an unreliable folder); the downloaded copy can be deleted")
+    }
+}
 $movedLegacy = Move-LegacyWorkFiles -OldDir $ScriptDir -NewDir $WorkDir
 if (@($movedLegacy).Count -gt 0) {
     Write-Log -Message ("Moved the generated files previously kept next to the app into " + $WorkDir + ": " + ($movedLegacy -join ", "))
@@ -1353,17 +1482,27 @@ if (@($movedLegacy).Count -gt 0) {
 function Invoke-Ack {
     param([string]$Payload, [switch]$NoPopups)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -match '^wue-ack://config(\?.*)?$') {
+    if ($p -match '^wue-ack://config(/|\?)') {
         $cfgRes = ConvertFrom-ConfigPayload -Payload $p
         if (-not $cfgRes.Ok) {
             Write-Log -Message ("Rejected config payload: " + $cfgRes.Error) -Level "WARN"
+            return 1
+        }
+        $stateCfg = Read-State
+        $knownCfgIds = @()
+        if ($stateCfg) { $knownCfgIds = ConvertTo-SafeArray (Get-CardProperty $stateCfg "recentReportIds") }
+        $lastCfgId = [string](Get-CardProperty $stateCfg "lastReportId")
+        if ($lastCfgId -ne "") { $knownCfgIds += $lastCfgId }
+        $knownCfgIds = @($knownCfgIds | Where-Object { $_ -ne "" } | Select-Object -Unique)
+        if ($knownCfgIds -notcontains $cfgRes.ReportId) {
+            Write-Log -Message ("Rejected config payload: report id is not one of the reports recently issued on this PC (known: " + ($knownCfgIds -join ", ") + "); the link did not come from one of our report pages, so the ack settings are unchanged") -Level "WARN"
             return 1
         }
         $cfg = Read-Config
         if ($cfgRes.Mode -ne "") { $cfg.ackMode = $cfgRes.Mode }
         if ($cfgRes.Seconds -ge 0) { $cfg.ackSeconds = $cfgRes.Seconds }
         Write-Config -Config $cfg
-        Write-Log -Message ("Ack configuration updated via report page: ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (saved to " + $ConfigPath + ")")
+        Write-Log -Message ("Ack configuration updated via report page (report " + $cfgRes.ReportId + "): ackMode=" + $cfg.ackMode + ", ackSeconds=" + $cfg.ackSeconds + " (saved to " + $ConfigPath + ")")
         return 0
     }
     $ackResult = ConvertFrom-AckPayload -Payload $Payload
@@ -1486,7 +1625,20 @@ try {
     $dbResult = Get-FeatureDb -CachedStamp $cachedStamp
     $db = $dbResult.Db
     Write-Log -Message ("Feature DB loaded from: " + $dbResult.Source)
-    $shouldShow = $Force -or ($null -eq $state) -or ($pendingKbIds.Count -gt 0)
+    $appUpdateAvailable = $false
+    $latestAppVersion = ""
+    try {
+        if ($db -and $db.PSObject.Properties["meta"] -and $db.meta) {
+            $latestAppVersion = [string](Get-CardProperty $db.meta "latestAppVersion")
+            if ($latestAppVersion -ne "" -and ([version]$latestAppVersion -gt [version]$AppVersion)) { $appUpdateAvailable = $true }
+        }
+    } catch {
+        Write-Log -Message "Could not compare the app version against the DB announcement" -Level "WARN"
+    }
+    if ($appUpdateAvailable) {
+        Write-Log -Message ("New app version announced by the feature DB: v" + $latestAppVersion + " (this install is v" + $AppVersion + "); the report opens to show it")
+    }
+    $shouldShow = $Force -or ($null -eq $state) -or ($pendingKbIds.Count -gt 0) -or $appUpdateAvailable
     if (-not $shouldShow) {
         $pruned = Get-PrunedStateFields -Acknowledged $acknowledged -InstalledIds $installedIds
         $recentReportIds = @($recentReportIds | Where-Object { $_ -ne "" })
@@ -1513,7 +1665,10 @@ try {
     Write-State -OsInfo $osInfo -AcknowledgedKbs $pruned.AcknowledgedKbs -RemoteDbStamp $dbResult.RemoteStamp -LastReportId $reportId -StartupRegistered $startupRegistered -RecentReportIds $recentReportIds
 
     if ($newlyRegistered) {
-        Show-InfoPopup -Message ("Windows Update Explainer has been installed on this PC." + [Environment]::NewLine + [Environment]::NewLine + "It runs quietly at every logon and opens a report (like the one opening now) only when updates you have not acknowledged yet are installed. No action is needed." + [Environment]::NewLine + [Environment]::NewLine + "Uninstall anytime by running this app again with -Uninstall.")
+        Show-InfoPopup -Message ("Windows Update Explainer has been installed on this PC." + [Environment]::NewLine + [Environment]::NewLine + "It runs quietly at every logon and opens a report (like the one opening now) only when updates you have not acknowledged yet are installed. No action is needed." + [Environment]::NewLine + [Environment]::NewLine + "The app is listed under Settings > Apps > Installed apps; uninstall it from there, or by running this app again with -Uninstall.")
+    }
+    if ($stabilizedTo -ne "" -and -not $Quiet -and -not $Boot) {
+        Show-InfoPopup -Message ("Windows Update Explainer was launched from a temporary folder, so it installed itself permanently at:" + [Environment]::NewLine + [Environment]::NewLine + $stabilizedTo + [Environment]::NewLine + [Environment]::NewLine + "Everything (logon task, report page buttons, Apps-installed entry) now points at that location, and the logon task runs it from there. You can safely delete the copy you downloaded; your acknowledgment history is kept either way.")
     }
     if (-not $Quiet) {
         try { Invoke-Item -Path $ReportPath } catch { try { Start-Process -FilePath $ReportPath } catch { Write-Log -Message "Could not open report automatically; open report.html manually" -Level "WARN" } }
