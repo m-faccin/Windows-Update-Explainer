@@ -222,7 +222,12 @@ Assert ($htmlSecs -match 'after 45 seconds') "banner shows custom seconds"
 
 Write-Host "== 6d. Ack/config payload parsing, config file, state pruning =="
 $a1 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127936,KB5124012'
-Assert ($a1.Ok -and $a1.ReportId -eq "0123456789ab" -and $a1.Kbs.Count -eq 2 -and $a1.Kbs[0] -eq "KB5127936") "valid ack payload parsed"
+Assert ($a1.Ok -and $a1.ReportId -eq "0123456789ab" -and $a1.Kbs.Count -eq 2 -and $a1.Kbs[0] -eq "KB5127936" -and $a1.Source -eq "click") "valid ack payload parsed; a bare link (no src) counts as a manual click"
+$a1b = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127936,KB5124012&src=auto'
+Assert ($a1b.Ok -and $a1b.Source -eq "auto" -and $a1b.Kbs.Count -eq 2) "automatic self-ack payload carries and parses src=auto"
+$a1c = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127936&src=click'
+Assert ($a1c.Ok -and $a1c.Source -eq "click" -and $a1c.Kbs.Count -eq 1) "explicit src=click payload parses"
+Assert (-not (ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB1&src=evil').Ok) "unknown src value rejected"
 $a2 = ConvertFrom-AckPayload -Payload 'javascript://x'
 Assert (-not $a2.Ok) "non wue-ack scheme rejected"
 $a3 = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB1,<script>'
@@ -267,11 +272,15 @@ Assert ($src -match '\[switch\]\$Uninstall') "CLI exposes -Uninstall"
 Assert ($src -match '\[string\]\$AckMode = ""') "CLI exposes -AckMode"
 Assert ($src -match '\[int\]\$AckSeconds = 0') "CLI exposes -AckSeconds"
 
-Write-Host "== 6d2. Ack feedback lives on the page; modal popups only for real failures =="
+Write-Host "== 6d2. Ack feedback: page state + a never-silent confirmation for manual acks =="
 Assert ($src -match "Marked as read - thank you.") "successful ack is confirmed on the page (green bar state)"
-Assert ($src -notmatch [regex]::Escape('Show-InfoPopup -Message ("Marked as read')) "a successful ack does not pop a modal dialog on top of the page feedback"
-Assert ($src -notmatch [regex]::Escape('could not mark this report as read')) "stale/rejected acks log quietly (the page banner already shows its own state)"
-Assert ($src -match [regex]::Escape('confirmed on the page itself (green banner)')) "the handler logs that confirmation is on the page"
+Assert ($src -match [regex]::Escape('if (-not $NoPopups -and $ackResult.Source -ne "auto") {')) "a manual ack always pops a visible confirmation even when the browser blocked the page script"
+Assert ($html -match [regex]::Escape("ack('auto');")) "the page timer identifies itself (src=auto) so the handler can stay silent for automatic acks"
+Assert ($html -match [regex]::Escape("ack('click');")) "the page button identifies itself as a manual click"
+Assert ($src -match [regex]::Escape('Show-InfoPopup -Message ("Marked as read - thank you."')) "the handler confirmation matches the page wording"
+Assert ($src -match [regex]::Escape('could not mark this report as read')) "a stale-page ack explains itself instead of failing silently"
+Assert ($src -match [regex]::Escape('superseded by a newer report')) "stale-page rejection tells the user how to proceed"
+Assert ($src -match [regex]::Escape('confirmed to the user')) "the handler logs that the user was notified"
 Assert ($src -match [regex]::Escape('Could not save the acknowledgment')) "a failed state save still surfaces visibly instead of only in the log"
 
 Write-Host "== 6i. Upgrade/uninstall removal safety guards =="
@@ -294,9 +303,9 @@ Assert ($src -match 'discarded the older copy from the previous install') "migra
 Assert ($src -match [regex]::Escape('User chose to keep')) "upgrade refusal path is honored"
 
 Write-Host "== 6j. Persistent install location + Installed-apps entry + update announcement =="
-Assert ($src -match '\$AppVersion = "2\.5\.0"') "app version bumped to 2.5.0"
+Assert ($src -match '\$AppVersion = "2\.6\.0"') "app version bumped to 2.6.0"
 $dbMeta = (Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json).meta
-Assert ($dbMeta.latestAppVersion -eq "2.5.0") "feature DB announces the current app version (latestAppVersion)"
+Assert ($dbMeta.latestAppVersion -eq "2.6.0") "feature DB announces the current app version (latestAppVersion)"
 Assert ($src -match [regex]::Escape('$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer"')) "per-user uninstall key path defined (Settings > Apps reads it)"
 Assert ($src -match 'function Register-UninstallEntry') "Apps-installed entry writer exists"
 Assert ($src -match 'function Clear-UninstallEntry') "Apps-installed entry remover exists"
@@ -350,7 +359,7 @@ Assert ((Install-StableCopy -Path $dlPs1 -StableDir $dlDir -UnstableDirs @($dlDi
 if ($PSVersionTable.Platform -eq "Win32NT") {
     Register-UninstallEntry -AppPath $stableExe
     $entry = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer" -ErrorAction SilentlyContinue
-    Assert ($null -ne $entry -and $entry.DisplayName -eq "Windows Update Explainer" -and $entry.DisplayVersion -eq "2.5.0") "Apps-installed entry roundtrip via HKCU"
+    Assert ($null -ne $entry -and $entry.DisplayName -eq "Windows Update Explainer" -and $entry.DisplayVersion -eq "2.6.0") "Apps-installed entry roundtrip via HKCU"
     Assert ($entry.UninstallString -eq ('"' + $stableExe + '" -Uninstall')) "the Settings uninstall button runs the app with -Uninstall"
     Assert ((Clear-UninstallEntry)) "the Apps-installed entry is removed"
     Assert ($null -eq (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer" -ErrorAction SilentlyContinue)) "the uninstall key is gone after clear"

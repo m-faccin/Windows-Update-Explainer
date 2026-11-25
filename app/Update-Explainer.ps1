@@ -10,7 +10,7 @@ param(
     [switch]$Uninstall
 )
 
-$AppVersion = "2.5.0"
+$AppVersion = "2.6.0"
 $FeatureDbUrl = "https://raw.githubusercontent.com/m-faccin/Windows-Update-Explainer_DB/main/features.json"
 $DbRefreshTimeoutSec = 8
 $MaxKbsInReport = 30
@@ -308,22 +308,24 @@ function Get-PrunedStateFields {
 function ConvertFrom-AckPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{8,64})(\?kbs=([A-Za-z0-9,%=]+))?$') {
-        return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://ack/<id>?kbs=..."; ReportId = ""; Kbs = @() }
+    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{8,64})(\?kbs=([A-Za-z0-9,%=]+))?(&src=(click|auto))?$') {
+        return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://ack/<id>?kbs=..."; ReportId = ""; Kbs = @(); Source = "" }
     }
     $rid = $Matches[1]
+    $src = "click"
+    if ($Matches[5] -eq "auto") { $src = "auto" }
     $kbs = @()
     if ($Matches[3] -and $Matches[3] -ne "") {
         $raw = [System.Net.WebUtility]::UrlDecode($Matches[3])
         if ($raw -notmatch '^KB\d+(,KB\d+)*$') {
-            return [pscustomobject]@{ Ok = $false; Error = "kbs list must be a comma-separated list of KB ids"; ReportId = $rid; Kbs = @() }
+            return [pscustomobject]@{ Ok = $false; Error = "kbs list must be a comma-separated list of KB ids"; ReportId = $rid; Kbs = @(); Source = $src }
         }
         $kbs = @($raw -split "," | ForEach-Object { $_.ToUpperInvariant() })
         if ($kbs.Count -gt 50) {
-            return [pscustomobject]@{ Ok = $false; Error = "too many KBs in one ack (max 50)"; ReportId = $rid; Kbs = @() }
+            return [pscustomobject]@{ Ok = $false; Error = "too many KBs in one ack (max 50)"; ReportId = $rid; Kbs = @(); Source = $src }
         }
     }
-    return [pscustomobject]@{ Ok = $true; Error = ""; ReportId = $rid; Kbs = @($kbs) }
+    return [pscustomobject]@{ Ok = $true; Error = ""; ReportId = $rid; Kbs = @($kbs); Source = $src }
 }
 
 function New-ReportId {
@@ -689,7 +691,7 @@ $AckScript = @'
   var num = document.getElementById('cfgsecs');
   var done = false;
   var warnOnClose = (mode === 'manual');
-  function ack() {
+  function ack(src) {
     if (done) { return; }
     done = true;
     warnOnClose = false;
@@ -698,9 +700,10 @@ $AckScript = @'
     if (txt) { txt.textContent = 'Marked as read - thank you.'; }
     if (btn) { btn.removeAttribute('href'); btn.textContent = '\u2713 Marked as read'; btn.setAttribute('aria-disabled', 'true'); }
     if (bar) { bar.className = bar.className + ' acked'; }
-    try { window.location.href = url; } catch (e) {}
+    if (!src) { src = 'click'; }
+    try { window.location.href = url + '&src=' + src; } catch (e) {}
   }
-  if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack(); }); }
+  if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack('click'); }); }
   function saveCfg() {
     var rid = bar.getAttribute('data-report-id');
     if (!rid) { st.textContent = 'Could not save: this page is missing its report id. Open a fresh report and change the mode there.'; return; }
@@ -720,7 +723,7 @@ $AckScript = @'
     var secs = secs0;
     var t = setInterval(function () {
       secs = secs - 1;
-      if (secs <= 0) { clearInterval(t); ack(); return; }
+      if (secs <= 0) { clearInterval(t); ack('auto'); return; }
       if (secs <= 10 || secs % 15 === 0) {
         if (txt) { txt.textContent = 'Marked as read automatically in ' + secs + 's, or click the button.'; }
       }
@@ -1533,7 +1536,10 @@ function Invoke-Ack {
     if ($rid -ne "") { $knownReportIds += $rid }
     $knownReportIds = @($knownReportIds | Where-Object { $_ -ne "" } | Select-Object -Unique)
     if ($knownReportIds -notcontains $ackResult.ReportId) {
-        Write-Log -Message ("Rejected ack payload: report id is not one of the reports recently issued on this PC (known: " + ($knownReportIds -join ", ") + "); the page was superseded by a newer report and its own banner still shows the marked state") -Level "WARN"
+        Write-Log -Message ("Rejected ack payload: report id is not one of the reports recently issued on this PC (known: " + ($knownReportIds -join ", ") + "); the page was superseded by a newer report, so nothing was marked as read") -Level "WARN"
+        if (-not $NoPopups) {
+            Show-ErrorPopup -Message ("Windows Update Explainer could not mark this report as read." + [Environment]::NewLine + [Environment]::NewLine + "The page you clicked was superseded by a newer report. Regenerate the report (run the app again, or with -Force) and use its button; the updates stay listed until then.")
+        }
         return 1
     }
     $installedIds = @($kbListAck | ForEach-Object { $_.Id })
@@ -1552,7 +1558,10 @@ function Invoke-Ack {
         if (-not $NoPopups) { Show-ErrorPopup -Message ("Windows Update Explainer could not save the acknowledgment." + [Environment]::NewLine + [Environment]::NewLine + "Reason: " + $_.Exception.Message + [Environment]::NewLine + [Environment]::NewLine + "Details are in explainer.log. Try again from a fresh report (-Force).") }
         return 1
     }
-    Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }) + " - confirmed on the page itself (green banner)")
+    Write-Log -Message ("Acknowledged via report page (report " + $ackResult.ReportId + ", source " + $ackResult.Source + "): " + $(if ($newlyAcked.Count -gt 0) { $newlyAcked -join ", " } else { "nothing new" }) + " - confirmed to the user")
+    if (-not $NoPopups -and $ackResult.Source -ne "auto") {
+        Show-InfoPopup -Message ("Marked as read - thank you." + [Environment]::NewLine + [Environment]::NewLine + "This report will not be listed again for the updates it covered; you can close the report page.")
+    }
     return 0
 }
 
