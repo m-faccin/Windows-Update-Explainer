@@ -300,7 +300,7 @@ Assert ($dbMeta.latestAppVersion -eq "2.5.0") "feature DB announces the current 
 Assert ($src -match [regex]::Escape('$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer"')) "per-user uninstall key path defined (Settings > Apps reads it)"
 Assert ($src -match 'function Register-UninstallEntry') "Apps-installed entry writer exists"
 Assert ($src -match 'function Clear-UninstallEntry') "Apps-installed entry remover exists"
-Assert ($src -match "Register-AckProtocol`n    Register-UninstallEntry") "registering the integration also registers the Apps-installed entry"
+Assert ($src -match "Register-AckProtocol\r?\n\s*Register-UninstallEntry") "registering the integration also registers the Apps-installed entry"
 Assert ($src -match [regex]::Escape('$recordedInstall = Get-InstallRecord')) "uninstall captures the install record before clearing it (stable copy removal)"
 Assert ($src -match [regex]::Escape('if (Clear-UninstallEntry) { $done += "Installed-apps entry" }')) "uninstall removes the Apps-installed entry"
 Assert ($src -match [regex]::Escape('$extraPath -ine $ScriptPath')) "uninstall also removes the recorded permanent copy when it differs from the launched one"
