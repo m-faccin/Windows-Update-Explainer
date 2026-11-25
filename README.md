@@ -77,9 +77,17 @@ Windows Defender (and some other antivirus tools) may flag the downloaded `Windo
 2. If Defender removed it from the download: re-download, and **before running it**, allow the app\'s permanent location instead of the download: `Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\Windows-Update-Explainer"`. The app installs itself there when run from an unreliable folder, so the exclusion covers the copy that actually runs.
 3. If Windows still refuses, disable PUA blocking for this download only (**App & browser control → Reputation-based protection settings → Potentially unwanted app blocking → Off**), run the app, then set it back On.
 
+**Bitdefender (`Gen:Heur.Krypt.x`, e.g. `Gen:Heur.Krypt.11`):** Bitdefender's Krypt heuristics fire on the same PS2EXE shape - the EXE carries large encoded blobs (the embedded script plus the base64 feature DB), which looks like packed/encrypted content to a heuristic scanner. To run it anyway:
+
+1. **Restore from quarantine:** Bitdefender → **Protection** → **Antivirus** → **Quarantine** → select `Windows-Update-Explainer.exe` → **Restore**, and leave **Create exception for the restored files** ON so it is not re-detected.
+2. Or add the exception manually: **Protection** → **Antivirus** → **Settings** → **Manage Exceptions** → **Add Exception** → pick the EXE file, or better the whole folder `%LOCALAPPDATA%\Windows-Update-Explainer` (the app copies itself there on first run, so the exclusion covers the copy the logon task actually executes), with the **Antivirus** module ticked.
+3. If the browser blocked the download itself, add the GitHub releases page under **Online Threat Prevention** exceptions too, or download it with a browser that has no Bitdefender extension.
+
+Then **report the false positive to Bitdefender Labs** so the hash gets cleared for everyone: from the Quarantine entry use **Send to Bitdefender for analysis** and note it as a false positive, or fill the online form ([Incorrect Detection: report a false positive](https://www.bitdefender.com/consumer/support/answer/29358/)) and attach the EXE. Until the build is code-signed (below), each release is a new hash and can be flagged once more - submitting every build is what breaks the "keeps flagging" loop.
+
 On a **work PC with managed Defender** you cannot change these settings yourself - ask IT to allow the file, or use the folder distribution instead (a plain `.ps1` + `.bat` that antivirus rarely flags, since nothing is compiled).
 
-**For long-term relief**, the maintainer options are: configure the signing secrets (Azure Trusted Signing, already wired in `release.yml`), submit the false positive to Microsoft ([File submission portal](https://www.microsoft.com/wdsi/filesubmission/)) so the hash gets cleared, or both - signed builds with reputation are rarely flagged.
+**For long-term relief**, the maintainer options are: configure the signing secrets (Azure Trusted Signing, already wired in `release.yml`), submit the false positive to Microsoft ([File submission portal](https://www.microsoft.com/wdsi/filesubmission/)) and to Bitdefender ([false-positive form](https://www.bitdefender.com/consumer/support/answer/29358/)) so the hash gets cleared, or both - signed builds with reputation are rarely flagged.
 
 ## Startup behavior and acknowledging updates
 
