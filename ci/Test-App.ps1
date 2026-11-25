@@ -85,10 +85,24 @@ Assert ((ConvertTo-MonthLabel -Key "unknown") -eq "Unknown date") "ConvertTo-Mon
 
 $db = Get-Content -Raw -Path $BundledDbPath | ConvertFrom-Json
 
+function Get-ExpectedLatest {
+    param($Db, [string]$MajorBuild)
+    $best = $null
+    foreach ($u in $Db.updates.PSObject.Properties) {
+        $b = [string](Get-CardProperty $u.Value "build")
+        if ($b -match ([regex]::Escape($MajorBuild) + '\.(\d+)')) {
+            $ubr = [int]$Matches[1]
+            if ($null -eq $best -or $ubr -gt $best.Ubr) { $best = [pscustomobject]@{ Kb = $u.Name; Ubr = $ubr } }
+        }
+    }
+    return $best
+}
+$exp26300 = Get-ExpectedLatest -Db $db -MajorBuild "26300"
+$exp26100 = Get-ExpectedLatest -Db $db -MajorBuild "26100"
 $l26300 = Get-LatestDbUpdate -Db $db -MajorBuild "26300"
-Assert ($l26300 -and $l26300.Kb -eq "KB5127936" -and $l26300.Ubr -eq 9818 -and $l26300.Build -eq "26300.9818") "Get-LatestDbUpdate 26H2 -> KB5127936 26300.9818"
+Assert ($l26300 -and $exp26300 -and $l26300.Kb -eq $exp26300.Kb -and $l26300.Ubr -eq $exp26300.Ubr -and $l26300.Build -eq ("26300." + $exp26300.Ubr)) ("Get-LatestDbUpdate 26H2 -> " + $exp26300.Kb + " 26300." + $exp26300.Ubr)
 $l26100 = Get-LatestDbUpdate -Db $db -MajorBuild "26100"
-Assert ($l26100 -and $l26100.Kb -eq "KB5127648" -and $l26100.Build -eq "26100.9711") "Get-LatestDbUpdate 24H2 -> KB5127648 26100.9711"
+Assert ($l26100 -and $exp26100 -and $l26100.Kb -eq $exp26100.Kb -and $l26100.Build -eq ("26100." + $exp26100.Ubr)) ("Get-LatestDbUpdate 24H2 -> " + $exp26100.Kb + " 26100." + $exp26100.Ubr)
 Assert ($null -eq (Get-LatestDbUpdate -Db $db -MajorBuild "")) "Get-LatestDbUpdate empty build -> null"
 
 $kbList = @(
@@ -116,7 +130,7 @@ $BundledDbPath = $savedBundled
 $EmbeddedDbBase64 = ""
 
 Write-Host "== 6. Render report (mock PC, real DB, skipped months) =="
-$osInfo = [pscustomobject]@{ DisplayVersion = "26H2"; Build = "26300"; UBR = 9818; FullBuild = "26300.9818"; Edition = "Professional"; IsWindows11 = $true; IsInsider = $false }
+$osInfo = [pscustomobject]@{ DisplayVersion = "26H2"; Build = "26300"; UBR = $exp26300.Ubr; FullBuild = ("26300." + $exp26300.Ubr); Edition = "Professional"; IsWindows11 = $true; IsInsider = $false }
 $pendingIds = @("KB5127936", "KB5124012")
 $html = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab"
 Set-Content -Path (Join-Path $TestDir "report.html") -Value $html -Encoding UTF8
@@ -139,14 +153,14 @@ Assert ($html -match 'id="kb-KB5127936"') "KB article anchor id kb-KB5127936"
 Assert ($html -match 'href="#kb-KB5127936"') "chip links to kb-KB5127936"
 $newCount = ([regex]::Matches($html, '<span class="newbadge">NEW</span>')).Count
 Assert ($newCount -eq 4) ("each of the 2 pending KBs has a NEW badge in its chip and in its article header (got " + $newCount + ")")
-Assert ($html -match 'Latest known update: KB5127936') "latest known update line"
+Assert ($html -match ('Latest known update: ' + [regex]::Escape($l26300.Kb))) "latest known update line"
 $rawDb = Get-Content -Raw -Path $BundledDbPath
 $expectedStamp = ""
 if ($rawDb -match '"updatedAt":\s*"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z"') {
     $expectedStamp = "$($Matches[1])-$($Matches[2])-$($Matches[3]) $($Matches[4]):$($Matches[5]):$($Matches[6]) UTC"
 }
 Assert ($expectedStamp -ne "" -and $html.Contains("Feature DB last updated: " + $expectedStamp)) "updatedAt normalized from DateTime to ISO display ($expectedStamp)"
-Assert ($html -match 'up to date with the latest known update') "PC reported up to date (UBR 9818 >= 9818)"
+Assert ($html -match 'up to date with the latest known update') ("PC reported up to date (UBR " + $exp26300.Ubr + " >= latest known " + $exp26300.Ubr + ")")
 Assert ($html -match 'First run on this PC') "first-run notice"
 
 $html2 = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127648") }) -ReportId "0123456789ab"
