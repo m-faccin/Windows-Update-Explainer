@@ -21,6 +21,13 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+      TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.TRUSTED_SIGNING_ACCOUNT_NAME }}
+      TRUSTED_SIGNING_CERT_PROFILE: ${{ secrets.TRUSTED_SIGNING_CERT_PROFILE }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (pinned)
@@ -37,7 +44,7 @@ jobs:
         run: .\packaging\Build-Exe.ps1 -OutputDir dist
 
       - name: Code-sign the EXE with Azure Trusted Signing (guarded - runs only when the signing secrets are set)
-        if: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.TRUSTED_SIGNING_ENDPOINT != '' && secrets.TRUSTED_SIGNING_ACCOUNT_NAME != '' && secrets.TRUSTED_SIGNING_CERT_PROFILE != '' }}
+        if: env.AZURE_TENANT_ID != '' && env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.TRUSTED_SIGNING_ENDPOINT != '' && env.TRUSTED_SIGNING_ACCOUNT_NAME != '' && env.TRUSTED_SIGNING_CERT_PROFILE != ''
         uses: azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0 (pinned)
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
