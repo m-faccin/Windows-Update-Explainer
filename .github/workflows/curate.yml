@@ -2,12 +2,10 @@ name: Curate feature database
 
 on:
   schedule:
-    # 14:00 UTC catches out-of-band/other-day releases within the day.
-    # 19:00 UTC = 8 PM CET in winter, ~1 h after Microsoft's 10:00 AM PT
-    # (7 PM CET) Patch Tuesday release, so release-day KBs are curated with
-    # almost no delay. Cron is UTC-only (no DST): in summer 19:00 UTC is
-    # 2 h after the 17:00 UTC release, still safely after publish.
-    - cron: '0 14 * * *'
+    # 19:00 UTC (7 PM UTC) = 8 PM CET in winter, ~1 h after Microsoft's
+    # 10:00 AM PT (7 PM CET) Patch Tuesday release, so release-day KBs are
+    # curated with almost no delay. Cron is UTC-only (no DST): in summer
+    # 19:00 UTC is 2 h after the 17:00 UTC release, still safely after.
     - cron: '0 19 * * *'
   workflow_dispatch:
     inputs:
