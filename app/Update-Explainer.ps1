@@ -690,9 +690,10 @@ $AckScript = @'
     if (done) { return; }
     done = true;
     warnOnClose = false;
+    try { document.title = '\u2713 ' + document.title; } catch (e) {}
     st.textContent = 'Marked as read. You can close this page.';
     if (txt) { txt.textContent = 'Marked as read - thank you.'; }
-    if (btn) { btn.removeAttribute('href'); btn.textContent = 'Marked as read'; }
+    if (btn) { btn.removeAttribute('href'); btn.textContent = '\u2713 Marked as read'; btn.setAttribute('aria-disabled', 'true'); }
     if (bar) { bar.className = bar.className + ' acked'; }
     try { window.location.href = url; } catch (e) {}
   }
@@ -806,11 +807,14 @@ h2.sec { font-size: 18px; border-bottom: 2px solid #0f3d6e; padding-bottom: 6px;
 .status { font-size: 11px; text-transform: uppercase; color: #4b5563; }
 a:focus-visible, .btn:focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; border-radius: 4px; }
 footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px solid #e5e7eb; padding-top: 12px; }
-#ackbar { position: fixed; left: 0; right: 0; bottom: 0; background: #0f3d6e; color: #fff; padding: 10px 18px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 14px; box-shadow: 0 -2px 8px rgba(0,0,0,0.25); z-index: 20; }
+#ackbar { position: fixed; left: 0; right: 0; bottom: 0; background: #0f3d6e; color: #fff; padding: 10px 18px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 14px; box-shadow: 0 -2px 8px rgba(0,0,0,0.25); z-index: 20; transition: background 0.25s ease; }
 #ackbar .btn { background: #fff; color: #0f3d6e; flex-shrink: 0; }
 #ackbar .btn:hover { background: #e5e7eb; }
 #ackbar.acked { background: #1a7f37; }
-#ackbar.acked .btn { display: none; }
+#ackbar.acked { animation: acked-flash 0.8s ease; }
+#ackbar.acked .btn { background: #dcfce7; color: #14532d; cursor: default; }
+#ackbar.acked .btn:hover { background: #dcfce7; }
+@keyframes acked-flash { 0% { box-shadow: 0 -2px 8px rgba(0,0,0,0.25); } 35% { box-shadow: 0 0 0 6px rgba(74,222,128,0.55), 0 -2px 14px rgba(0,0,0,0.35); } 100% { box-shadow: 0 -2px 8px rgba(0,0,0,0.25); } }
 #ackstatus { font-weight: 600; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
