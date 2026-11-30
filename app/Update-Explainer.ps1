@@ -418,30 +418,44 @@ function New-AckListener {
     return [pscustomobject]@{ Listener = $listener; Port = $port }
 }
 
-function Read-AckHttpRequestLine {
-    param($Stream)
+function Read-AckHttpRequest {
+    param($Stream, [int]$MaxHeadBytes = 8192)
     try {
         $buffer = New-Object byte[] 4096
         $text = ""
         $Stream.ReadTimeout = 5000
-        while ($text.Length -lt 8192) {
-            $read = $Stream.Read($buffer, 0, $buffer.Length)
+        while ($text.Length -lt $MaxHeadBytes) {
+            $toRead = $buffer.Length
+            if (($MaxHeadBytes - $text.Length) -lt $toRead) { $toRead = $MaxHeadBytes - $text.Length }
+            $read = $Stream.Read($buffer, 0, $toRead)
             if ($read -le 0) { break }
             $text = $text + [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
             if ($text.Contains("`r`n`r`n")) { break }
         }
+        if (-not $text.Contains("`r`n`r`n")) { return $null }
         $lines = $text -split "`r`n"
-        if ($lines.Count -gt 0) { return $lines[0] }
-        return ""
+        $parts = $lines[0] -split " "
+        if ($parts.Count -ne 3 -or $parts[2] -notmatch '^HTTP/1\.[01]$') { return $null }
+        $headers = @{}
+        for ($i = 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -eq "") { break }
+            $colon = $lines[$i].IndexOf(":")
+            if ($colon -le 0) { return $null }
+            $name = $lines[$i].Substring(0, $colon).Trim().ToLowerInvariant()
+            $value = $lines[$i].Substring($colon + 1).Trim()
+            if ($headers.ContainsKey($name)) { return $null }
+            $headers[$name] = $value
+        }
+        return [pscustomobject]@{ Method = $parts[0].ToUpperInvariant(); Path = $parts[1]; Headers = $headers }
     } catch {
-        return ""
+        return $null
     }
 }
 
 function Write-AckHttpResponse {
     param($Stream, [int]$Status, [string]$Reason, [string]$Body)
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
-    $head = "HTTP/1.1 " + $Status + " " + $Reason + "`r`nContent-Type: text/plain; charset=utf-8`r`nContent-Length: " + $bodyBytes.Length + "`r`nCache-Control: no-store`r`nConnection: close`r`nAccess-Control-Allow-Origin: *`r`n`r`n"
+    $head = "HTTP/1.1 " + $Status + " " + $Reason + "`r`nContent-Type: text/plain; charset=utf-8`r`nContent-Length: " + $bodyBytes.Length + "`r`nCache-Control: no-store`r`nConnection: close`r`nAccess-Control-Allow-Origin: null`r`n`r`n"
     $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
     try {
         $Stream.Write($headBytes, 0, $headBytes.Length)
@@ -469,15 +483,22 @@ function Invoke-AckListenerStep {
         $client = $ListenerInfo.Listener.AcceptTcpClient()
         $client.ReceiveTimeout = 10000
         $stream = $client.GetStream()
-        $requestLine = Read-AckHttpRequestLine -Stream $stream
-        $method = ""
-        $path = ""
-        if ($requestLine -match '^([A-Za-z]+)[ \t]+([^ \t]+)[ \t]+HTTP') {
-            $method = $Matches[1].ToUpperInvariant()
-            $path = $Matches[2]
-        }
-        if ($path -eq "") {
+        $req = Read-AckHttpRequest -Stream $stream
+        if ($null -eq $req) {
             Write-AckHttpResponse -Stream $stream -Status 400 -Reason "Bad Request" -Body "bad request"
+            return "continue"
+        }
+        $method = $req.Method
+        $path = $req.Path
+        $host = ""
+        if ($req.Headers.ContainsKey("host")) { $host = [string]$req.Headers["host"] }
+        $origin = ""
+        if ($req.Headers.ContainsKey("origin")) { $origin = [string]$req.Headers["origin"] }
+        $expectedHost = "127.0.0.1:" + $ListenerInfo.Port
+        $originOk = ($origin -eq "" -or [string]::Equals($origin, "null", [System.StringComparison]::Ordinal))
+        if (-not [string]::Equals($host, $expectedHost, [System.StringComparison]::OrdinalIgnoreCase) -or -not $originOk) {
+            Write-Log -Message ("Rejected request to the mark-as-read endpoint (Host='" + $host + "', Origin='" + $origin + "', expected Host=" + $expectedHost + " and Origin absent or 'null'); the report page is the only intended client") -Level "WARN"
+            Write-AckHttpResponse -Stream $stream -Status 403 -Reason "Forbidden" -Body "forbidden"
             return "continue"
         }
         if ($path -eq "/ping") {

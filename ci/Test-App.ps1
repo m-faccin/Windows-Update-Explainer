@@ -300,11 +300,15 @@ Assert ((ConvertFrom-AckRequestPath -Path "/config/0123456789ab?mode=manual&secs
 Assert ($null -eq (ConvertFrom-AckRequestPath -Path "/evil/x")) "unknown paths are not converted to payloads"
 Assert ($null -eq (ConvertFrom-AckRequestPath -Path ("/ack/" + ("a" * 3000)))) "oversized request paths are rejected before parsing"
 function Invoke-TestAckRequest {
-    param($ListenerInfo, [string]$RequestLine)
+    param($ListenerInfo, [string]$RequestLine, [string[]]$HeaderLines = @())
+    $hasHost = @($HeaderLines | Where-Object { $_ -like "Host:*" }).Count -gt 0
+    $allHeaders = @()
+    if (-not $hasHost) { $allHeaders += ("Host: 127.0.0.1:" + $ListenerInfo.Port) }
+    $allHeaders += $HeaderLines
     $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $ListenerInfo.Port)
     try {
         $s = $c.GetStream()
-        $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestLine + "`r`n`r`n")
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestLine + "`r`n" + ($allHeaders -join "`r`n") + "`r`n`r`n")
         $s.Write($bytes, 0, $bytes.Length)
         $s.Flush()
         $step = Invoke-AckListenerStep -ListenerInfo $ListenerInfo -WaitMs 100
@@ -318,7 +322,7 @@ function Invoke-TestAckRequest {
 $r1 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ping HTTP/1.1"
 Assert ($r1.Step -eq "continue") "the ping request keeps the listener alive"
 Assert ($r1.Response -match '^HTTP/1\.1 200') "the listener answers a plain HTTP request"
-Assert ($r1.Response -match 'Access-Control-Allow-Origin: \*') "responses carry CORS so the file:// report page can read them"
+Assert ($r1.Response -match 'Access-Control-Allow-Origin: null') "responses carry the narrow CORS value a file:// page needs (Origin: null), not the wildcard"
 $r2 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /evil HTTP/1.1"
 Assert ($r2.Step -eq "continue" -and $r2.Response -match '^HTTP/1\.1 404') "unknown endpoints are rejected without stopping the listener"
 Write-State -OsInfo $osInfo -AcknowledgedKbs @() -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
@@ -351,6 +355,35 @@ $ackL5 = New-AckListener
 Invoke-AckListener -ListenerInfo $ackL5 -MaxSeconds 1
 Assert ((Get-Content -Raw -Path $LogPath) -match 'timed out after 1 s without an acknowledgment') "the listener stops by itself when its lifetime elapses (timeout path)"
 Assert ($src -match [regex]::Escape('[int]$MaxSeconds = 7200')) "the default listener lifetime is 2 hours (7200 s), not 12"
+
+Write-Host "== 6d1c. Host/Origin validation, header limits, method allowlist =="
+$ackL6 = New-AckListener
+$h1 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Host: 127.0.0.1:1")
+Assert ($h1.Step -eq "continue" -and $h1.Response -match '^HTTP/1\.1 403') "a request with a wrong Host header (foreign origin) is rejected with 403"
+$h2 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Origin: https://evil.example")
+Assert ($h2.Step -eq "continue" -and $h2.Response -match '^HTTP/1\.1 403') "a request with a non-null Origin header (any web page) is rejected with 403"
+$h3 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Origin: null")
+Assert ($h3.Step -eq "continue" -and $h3.Response -match '^HTTP/1\.1 200') "a request with Origin: null (what a file:// report page sends) is accepted"
+$h4 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Host: ")
+Assert ($h4.Step -eq "continue" -and $h4.Response -match '^HTTP/1\.1 403') "a request without a Host header value is rejected with 403"
+$h5 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Host: 127.0.0.1:" + $ackL6.Port, "Origin: NULL")
+Assert ($h5.Step -eq "continue" -and $h5.Response -match '^HTTP/1\.1 403') "the Origin check is ordinal: only the exact literal string 'null' is accepted"
+$c6 = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $ackL6.Port)
+try {
+    $s6 = $c6.GetStream()
+    $big = "GET /ping HTTP/1.1`r`nHost: 127.0.0.1:" + $ackL6.Port + "`r`nX-Big: " + ("a" * 20000) + "`r`n`r`n"
+    $b6 = [System.Text.Encoding]::ASCII.GetBytes($big)
+    $s6.Write($b6, 0, $b6.Length)
+    $s6.Flush()
+    $step6 = Invoke-AckListenerStep -ListenerInfo $ackL6 -WaitMs 100
+    $buf6 = New-Object byte[] 8192
+    $n6 = $s6.Read($buf6, 0, $buf6.Length)
+    $resp6 = [System.Text.Encoding]::ASCII.GetString($buf6, 0, $n6)
+} finally { $c6.Close() }
+Assert ($step6 -eq "continue" -and $resp6 -match '^HTTP/1\.1 400') "oversized request headers (over the 8 KB head limit) are rejected with 400"
+Assert ($src -notmatch 'Access-Control-Allow-Origin: \*') "the wildcard CORS header is gone from the source"
+Assert ((Get-Content -Raw -Path $LogPath) -match 'Rejected request to the mark-as-read endpoint') "a rejected Host/Origin request is logged as WARN"
+$ackL6.Listener.Stop()
 
 Write-Host "== 6d2. Ack feedback: page state + a never-silent confirmation for manual acks =="
 Assert ($src -match "Marked as read - thank you.") "successful ack is confirmed on the page (green bar state)"
