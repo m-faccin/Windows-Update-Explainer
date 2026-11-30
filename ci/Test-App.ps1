@@ -524,6 +524,31 @@ if ($PSVersionTable.Platform -eq "Win32NT") {
     Assert (@($live).Count -eq 0) "Get-InstalledKbs degrades to an empty list when both sources are unavailable"
 }
 
+Write-Host "== 6e2. Defender and .NET updates are skipped on purpose =="
+Assert (Test-ExcludedUpdateTitle -Title "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.401.123.0)") "Defender security-intelligence update title is excluded"
+Assert (Test-ExcludedUpdateTitle -Title "Definition Update for Microsoft Defender Antivirus - KB2267602") "Defender definition update title is excluded"
+Assert (Test-ExcludedUpdateTitle -Title "Platform Update for Microsoft Defender Antivirus (KB4052623)") "Defender platform update title is excluded"
+Assert (Test-ExcludedUpdateTitle -Title "2026-11 Cumulative Update for Microsoft Windows Server... for .NET Framework 3.5 and 4.8.1 for Windows 11 (KB5032078)") ".NET Framework rollup title is excluded"
+Assert (Test-ExcludedUpdateTitle -Title "Security Update for Microsoft .NET 8.0.12 for Windows 11 x64 (KB5033330)") "modern .NET servicing title is excluded"
+Assert (-not (Test-ExcludedUpdateTitle -Title "2026-11 Cumulative Update for Windows 11 Version 26H2 for x64-based Systems (KB5132061)")) "a Windows cumulative update is kept"
+Assert (-not (Test-ExcludedUpdateTitle -Title "Servicing Stack Update for Windows 11 Version 26H2 (KB5034441)")) "a servicing stack update is kept"
+Assert (-not (Test-ExcludedUpdateTitle -Title "")) "an empty title is never excluded"
+$histEx = @(
+    [pscustomobject]@{ Id = "KB2267602"; InstalledOn = "2026-11-29"; Title = "Definition Update for Microsoft Defender Antivirus - KB2267602" }
+    [pscustomobject]@{ Id = "KB5032078"; InstalledOn = "2026-11-12"; Title = "2026-11 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11 (KB5032078)" }
+    [pscustomobject]@{ Id = "KB5132061"; InstalledOn = "2026-11-10"; Title = "2026-11 Cumulative Update for Windows 11 Version 26H2 for x64-based Systems (KB5132061)" }
+)
+$excludedIds = Get-ExcludedKbIds -HistoryList $histEx
+Assert ($excludedIds.Count -eq 2 -and $excludedIds -contains "KB2267602" -and $excludedIds -contains "KB5032078" -and $excludedIds -notcontains "KB5132061") "Get-ExcludedKbIds collects the Defender/.NET ids only, deduplicated"
+Assert ((Get-ExcludedKbIds -HistoryList @([pscustomobject]@{ Id = "KB5132061"; InstalledOn = "" })).Count -eq 0) "a history entry without a title is never excluded"
+$mergedEx = Merge-KbLists -HistoryList $histEx -HotfixList @(
+    [pscustomobject]@{ Id = "KB2267602"; InstalledOn = "2026-11-29" }
+    [pscustomobject]@{ Id = "KB5032078"; InstalledOn = "2026-11-12" }
+)
+$visibleEx = @($mergedEx | Where-Object { $excludedIds -notcontains $_.Id })
+Assert ($visibleEx.Count -eq 1 -and $visibleEx[0].Id -eq "KB5132061") "a Defender/.NET KB re-appearing from Get-HotFix is filtered out of the merged list too"
+Assert ($src -match [regex]::Escape('Get-ExcludedKbIds -HistoryList $history')) "Get-InstalledKbs applies the Defender/.NET exclusion to the merged list"
+
 Write-Host "== 6e. Remote DB candidate validation =="
 $goodJson = '{"meta":{"updatedAt":"2026-01-02T03:04:05Z"},"updates":{"KB5127648":{"build":"26100.9711","date":"2026-10","cards":[],"knownIssues":[]}}}'
 Assert (Test-RemoteDb -RawJson $goodJson -Candidate ($goodJson | ConvertFrom-Json)) "valid remote DB accepted"
