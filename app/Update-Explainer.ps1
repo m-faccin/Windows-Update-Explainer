@@ -205,6 +205,23 @@ function Get-OsInfo {
     }
 }
 
+function Test-ExcludedUpdateTitle {
+    param([string]$Title)
+    if ($Title -match 'Definition Update|Security Intelligence Update|Platform Update for Microsoft Defender|Microsoft Defender|Antimalware|Anti-malware') { return $true }
+    if ($Title -match 'for \.NET|\.NET Framework|\.NET [0-9]') { return $true }
+    return $false
+}
+
+function Get-ExcludedKbIds {
+    param($HistoryList)
+    $ids = @()
+    foreach ($e in @($HistoryList)) {
+        if ($null -eq $e) { continue }
+        if (Test-ExcludedUpdateTitle -Title ([string]$e.Title)) { $ids += [string]$e.Id }
+    }
+    return @($ids | Where-Object { $_ -ne "" } | Select-Object -Unique)
+}
+
 function Get-UpdateHistoryKbs {
     $list = @()
     try {
@@ -223,7 +240,7 @@ function Get-UpdateHistoryKbs {
                 if ($kb -eq "") { continue }
                 $date = ""
                 try { if ($e.Date) { $date = ([datetime]$e.Date).ToString("yyyy-MM-dd") } } catch { }
-                $list += [pscustomobject]@{ Id = $kb; InstalledOn = $date }
+                $list += [pscustomobject]@{ Id = $kb; InstalledOn = $date; Title = $title }
             }
         }
     } catch {
@@ -265,7 +282,13 @@ function Get-InstalledKbs {
         Write-Log -Message ("Get-HotFix unavailable (" + $_.Exception.Message + ")") -Level "WARN"
     }
     $merged = Merge-KbLists -HistoryList $history -HotfixList $hotfix
-    Write-Log -Message ("Detected " + $merged.Count + " KB updates (" + @($history).Count + " from the Windows Update history incl. Store-serviced updates, " + @($hotfix).Count + " from Get-HotFix, duplicates merged)")
+    $excluded = Get-ExcludedKbIds -HistoryList $history
+    if (@($excluded).Count -gt 0) {
+        $before = @($merged).Count
+        $merged = @($merged | Where-Object { $excluded -notcontains $_.Id })
+        Write-Log -Message ("Skipped " + ($before - @($merged).Count) + " Defender definition/platform update(s) and .NET runtime update(s) on purpose (they recur constantly, have no curated explanation and would bury the updates worth reviewing): " + ($excluded -join ", "))
+    }
+    Write-Log -Message ("Detected " + $merged.Count + " KB updates (" + @($history).Count + " from the Windows Update history incl. Store-serviced updates, " + @($hotfix).Count + " from Get-HotFix, duplicates merged, Defender/.NET updates skipped)")
     return $merged
 }
 
@@ -1132,7 +1155,7 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
         [void]$sb.AppendLine(('<p class="kbmeta">Showing the ' + $MaxKbsInReport + ' most recent of ' + $KbList.Count + ' installed updates.</p>'))
     }
     if ($KbList.Count -eq 0) {
-        [void]$sb.AppendLine('<p>No KB updates were detected on this PC. This tool reads the local Windows Update history and the Get-HotFix list; some components (for example Store-serviced or Enterprise-managed packages) do not report to either source, so the list may be shorter than what Windows Update itself shows.</p>')
+        [void]$sb.AppendLine('<p>No KB updates were detected on this PC. This tool reads the local Windows Update history and the Get-HotFix list; some components (for example Store-serviced or Enterprise-managed packages) do not report to either source, so the list may be shorter than what Windows Update itself shows. Windows Defender definition/platform updates and .NET runtime updates are skipped on purpose: they recur constantly, have no curated explanation, and would bury the updates worth reviewing.</p>')
     }
     [void]$sb.AppendLine('</section>')
 
