@@ -96,7 +96,7 @@ None of that executes anything untrusted: the only network egress in `app/` is t
 
 On a **work PC with managed Defender** you cannot change these settings yourself - ask IT to allow the file, or use the folder distribution with an AV exclusion for its folder (see above).
 
-**For long-term relief**, the maintainer options are: configure the signing secrets (Azure Trusted Signing, already wired in `release.yml`), submit the false positive to Microsoft ([File submission portal](https://www.microsoft.com/wdsi/filesubmission/)) and to Bitdefender ([false-positive form](https://www.bitdefender.com/consumer/support/answer/29358/)) so the hash gets cleared, or both - signed builds with reputation are rarely flagged.
+**For long-term relief**, the maintainer options are: configure the signing secrets (Azure Trusted Signing, already wired in `release.yml`), submit the false positive to Microsoft ([File submission portal](https://www.microsoft.com/wdsi/filesubmission/)) and to Bitdefender ([false-positive form](https://www.bitdefender.com/consumer/support/answer/29358/)) so the hash gets cleared, or both - signed builds with reputation are rarely flagged. **Every release must also be scanned and the result recorded**: see [docs/release-av-scan.md](docs/release-av-scan.md) for the required manual VirusTotal step, the recorded results table, and the proposed (but deliberately unapplied) detection-reduction changes - nothing gets claimed to reduce detections without a measured before/after scan.
 
 ## Startup behavior and acknowledging updates
 
