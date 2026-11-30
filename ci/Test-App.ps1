@@ -79,6 +79,12 @@ Assert (-not (Test-SafeUri -Uri "ms-settings:bad uri")) "Test-SafeUri blocks ms-
 Assert (-not (Test-SafeUri -Uri "")) "Test-SafeUri blocks empty"
 Assert (-not (Test-SafeUri -Uri $null)) "Test-SafeUri blocks null"
 
+Assert (Test-AppDownloadUri -Uri "https://github.com/m-faccin/Windows-Update-Explainer/releases/latest/download/Windows-Update-Explainer.exe") "Test-AppDownloadUri allows the project's own GitHub release URL"
+Assert (-not (Test-AppDownloadUri -Uri "https://evil.example/Windows-Update-Explainer.exe")) "Test-AppDownloadUri blocks an update downloadUrl pointing at a foreign host"
+Assert (-not (Test-AppDownloadUri -Uri "https://github.com/evil/Windows-Update-Explainer/releases/download/x.exe")) "Test-AppDownloadUri blocks a GitHub URL outside the project repo"
+Assert (-not (Test-AppDownloadUri -Uri "https://github.com/m-faccin/Windows-Update-Explainer.evil/x")) "Test-AppDownloadUri blocks a look-alike repo prefix"
+Assert (Test-AppDownloadUri -Uri "https://SUPPORT.microsoft.com/help/KB5127648" -eq $false) "Test-AppDownloadUri stays stricter than Test-SafeUri (KB source links keep the broader https rule)"
+
 Assert ((ConvertTo-MonthLabel -Key "2026-10") -eq "October 2026") "ConvertTo-MonthLabel 2026-10"
 Assert ((ConvertTo-MonthLabel -Key "2026-08") -eq "August 2026") "ConvertTo-MonthLabel 2026-08"
 Assert ((ConvertTo-MonthLabel -Key "unknown") -eq "Unknown date") "ConvertTo-MonthLabel unknown"
@@ -659,6 +665,12 @@ Assert ($htmlEvil -notmatch '<img src=x') "summary cannot inject tags"
 Assert ($htmlEvil -notmatch 'href="javascript:') "no javascript: hrefs rendered"
 Assert ($htmlEvil -notmatch 'msSettingsUri') "evil msSettingsUri dropped"
 Assert ($htmlEvil -match [regex]::Escape('&lt;b&gt;bold&lt;/b&gt;')) "known-issue title escaped"
+$evil.meta | Add-Member -MemberType NoteProperty -Name "latestAppVersion" -Value "999.0.0" -Force
+$evil.meta | Add-Member -MemberType NoteProperty -Name "downloadUrl" -Value "https://evil.example/payload.exe" -Force
+$evil.meta | Add-Member -MemberType NoteProperty -Name "changelog" -Value "evil changelog" -Force
+$htmlEvilUpd = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB9999999") -Db $evil -DbSource "remote" -State $null -ReportId "0123456789ab"
+Assert ($htmlEvilUpd -notmatch 'evil\.example') "the update banner drops a downloadUrl pointing outside the project repo"
+Assert ($htmlEvilUpd -match 'New version available') "the update banner still renders without the foreign download link"
 
 Write-Host "== 8. Embedded-DB marker present for Build-Exe.ps1 =="
 Assert ($src -match [regex]::Escape('$EmbeddedDbBase64 = ""')) "embedded DB marker line exists for packaging"

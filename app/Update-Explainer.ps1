@@ -75,6 +75,12 @@ function Show-ConfirmPopup {
     }
 }
 
+function Test-AppDownloadUri {
+    param([string]$Uri)
+    if (-not (Test-SafeUri -Uri $Uri)) { return $false }
+    return $Uri.Trim().StartsWith("https://github.com/m-faccin/Windows-Update-Explainer/", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function Test-SafeUri {
     param([string]$Uri)
     if ([string]::IsNullOrWhiteSpace($Uri)) { return $false }
@@ -1060,7 +1066,7 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
             [void]$sb.AppendLine('<div class="update-card">')
             [void]$sb.AppendLine(('<h2>New version available: v{0}</h2>') -f (Esc $latestApp))
             if ($cl -ne "") { [void]$sb.AppendLine(('<p>Changelog: {0}</p>') -f (Esc $cl)) }
-            if ((Test-SafeUri -Uri $dl)) {
+            if ((Test-AppDownloadUri -Uri $dl)) {
                 [void]$sb.AppendLine((('<p><a class="btn" href="{0}" target="_blank" rel="noopener noreferrer">Download v{1}</a></p>') -f (Esc $dl), (Esc $latestApp)))
             } else {
                 [void]$sb.AppendLine('<p>Download it from the project repository releases page.</p>')
