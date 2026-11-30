@@ -27,7 +27,7 @@ Not trusted: the LLM curation output (validated through `ci/Common.psm1` before 
 
 ## Scope
 
-- The PowerShell/VBS/BAT app in `app/`, the build in `packaging/`, and the CI in `ci/`
+- The PowerShell/BAT app in `app/`, the build in `packaging/`, and the CI in `ci/`
 - The `Windows-Update-Explainer.exe` published in Releases — **unsigned by default**: the release workflow signs it via Azure Trusted Signing only when the six signing secrets are configured, so unless the release notes state otherwise you should assume an unsigned EXE (see the README's "Antivirus false positives" section)
 - The public feature database mirror `m-faccin/Windows-Update-Explainer_DB` (data only)
 

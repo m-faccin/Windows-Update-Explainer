@@ -474,10 +474,12 @@ Assert ($stableExe3 -eq $stableExe -and (Get-Content -Raw -Path $stableExe) -mat
 Assert ((Install-StableCopy -Path (Join-Path $keepDir "Windows-Update-Explainer.exe") -StableDir $homeDir -UnstableDirs @($dlDir)) -eq (Join-Path $keepDir "Windows-Update-Explainer.exe")) "a launch from a reliable folder is left where it is"
 $dlPs1 = Join-Path $dlDir "Update-Explainer.ps1"
 Set-Content -Path $dlPs1 -Value "fake ps1" -Encoding UTF8
-foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) { Set-Content -Path (Join-Path $dlDir $n) -Value ("fake " + $n) -Encoding UTF8 }
+foreach ($n in @("Update-Explainer.bat", "features.json")) { Set-Content -Path (Join-Path $dlDir $n) -Value ("fake " + $n) -Encoding UTF8 }
 $stablePs1 = Install-StableCopy -Path $dlPs1 -StableDir $homeDir -UnstableDirs @($dlDir)
 Assert ($stablePs1 -eq (Join-Path $homeDir "Update-Explainer.ps1")) "a folder distribution from an unstable folder is copied into the stable folder"
 Assert ((Test-Path (Join-Path $homeDir "Update-Explainer.bat")) -and (Test-Path (Join-Path $homeDir "features.json"))) "the launcher and DB files are copied along with the script"
+Assert (-not (Test-Path (Join-Path $RepoRoot "app/Update-Explainer.vbs"))) "the .vbs launcher (a classic dropper signature) is gone from the repo"
+Assert ($src -notmatch 'Update-Explainer\.vbs') "the app no longer references the .vbs launcher anywhere"
 Assert ((Install-StableCopy -Path $dlPs1 -StableDir $dlDir -UnstableDirs @($dlDir)) -eq $dlPs1) "the stable dir being the launched dir is a no-op (no self-copy)"
 
 if ($PSVersionTable.Platform -eq "Win32NT") {

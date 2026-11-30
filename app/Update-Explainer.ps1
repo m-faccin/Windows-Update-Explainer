@@ -1332,7 +1332,7 @@ function Install-StableCopy {
         if ($replace) {
             Copy-Item -Path $Path -Destination $target -Force -ErrorAction Stop
             if ($isPs1) {
-                foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+                foreach ($n in @("Update-Explainer.bat", "features.json")) {
                     $c = Join-Path $srcDir $n
                     if (Test-Path $c) {
                         try { Copy-Item -Path $c -Destination (Join-Path $StableDir $n) -Force -ErrorAction Stop } catch { Write-Log -Message ("Could not copy " + $n + " to the permanent location: " + $_.Exception.Message) -Level "WARN" }
@@ -1479,7 +1479,7 @@ function Remove-OldAppFile {
         return
     }
     if ($Path.ToLowerInvariant().EndsWith(".ps1")) {
-        foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+        foreach ($n in @("Update-Explainer.bat", "features.json")) {
             $p = Join-Path $dir $n
             if (Test-Path $p) {
                 try { Remove-Item -Path $p -Force -ErrorAction Stop; $deleted += $n } catch { Write-Log -Message ("Could not remove " + $p + ": " + $_.Exception.Message) -Level "WARN" }
@@ -1569,7 +1569,7 @@ function Remove-AppFiles {
         return $removed
     }
     $dir = Split-Path -Parent $Path
-    foreach ($n in @("Update-Explainer.ps1", "Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+    foreach ($n in @("Update-Explainer.ps1", "Update-Explainer.bat", "features.json")) {
         $p = Join-Path $dir $n
         if (Test-Path $p) {
             try {
