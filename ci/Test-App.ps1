@@ -79,6 +79,12 @@ Assert (-not (Test-SafeUri -Uri "ms-settings:bad uri")) "Test-SafeUri blocks ms-
 Assert (-not (Test-SafeUri -Uri "")) "Test-SafeUri blocks empty"
 Assert (-not (Test-SafeUri -Uri $null)) "Test-SafeUri blocks null"
 
+Assert (Test-AppDownloadUri -Uri "https://github.com/m-faccin/Windows-Update-Explainer/releases/latest/download/Windows-Update-Explainer.exe") "Test-AppDownloadUri allows the project's own GitHub release URL"
+Assert (-not (Test-AppDownloadUri -Uri "https://evil.example/Windows-Update-Explainer.exe")) "Test-AppDownloadUri blocks an update downloadUrl pointing at a foreign host"
+Assert (-not (Test-AppDownloadUri -Uri "https://github.com/evil/Windows-Update-Explainer/releases/download/x.exe")) "Test-AppDownloadUri blocks a GitHub URL outside the project repo"
+Assert (-not (Test-AppDownloadUri -Uri "https://github.com/m-faccin/Windows-Update-Explainer.evil/x")) "Test-AppDownloadUri blocks a look-alike repo prefix"
+Assert (-not (Test-AppDownloadUri -Uri "https://SUPPORT.microsoft.com/help/KB5127648")) "Test-AppDownloadUri stays stricter than Test-SafeUri (KB source links keep the broader https rule)"
+
 Assert ((ConvertTo-MonthLabel -Key "2026-10") -eq "October 2026") "ConvertTo-MonthLabel 2026-10"
 Assert ((ConvertTo-MonthLabel -Key "2026-08") -eq "August 2026") "ConvertTo-MonthLabel 2026-08"
 Assert ((ConvertTo-MonthLabel -Key "unknown") -eq "Unknown date") "ConvertTo-MonthLabel unknown"
@@ -273,9 +279,18 @@ Set-Content -Path $ConfigPath -Value '{"ackMode":"weird","ackSeconds":99999}' -E
 $cfgInvalid = Read-Config
 Assert ($cfgInvalid.ackMode -eq "auto" -and $cfgInvalid.ackSeconds -eq 30) "out-of-range config values fall back to defaults"
 Remove-Item -Path $ConfigPath -Force
-$rid1 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
-$rid2 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
-Assert ($rid1 -match '^[a-f0-9]{12}$' -and $rid1 -eq $rid2) "New-ReportId is 12 hex chars and deterministic"
+$rid1 = New-ReportId
+$rid2 = New-ReportId
+Assert ($rid1 -match '^[a-f0-9]{32}$') "New-ReportId is 32 hex chars (128-bit)"
+Assert ($rid1 -ne $rid2) "New-ReportId is random, not derived from guessable input"
+$rids = @(1..20 | ForEach-Object { New-ReportId })
+Assert (@($rids | Select-Object -Unique).Count -eq 20) "New-ReportId is unique across 20 draws"
+$aOld = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648&src=click'
+Assert ($aOld.Ok -and $aOld.ReportId -eq "0123456789ab") "old 12-hex report ids (stored in state.json by earlier versions) still parse in ack payloads"
+$cOld = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=manual'
+Assert ($cOld.Ok -and $cOld.ReportId -eq "0123456789ab") "old 12-hex report ids still parse in config payloads"
+Assert (-not (ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789abcdef?kbs=KB5127648').Ok) "ids that are neither 12 nor 32 hex chars are rejected"
+Assert (-not (ConvertFrom-AckPayload -Payload ('wue-ack://ack/' + ("f" * 32) + 'z?kbs=KB5127648')).Ok) "32-hex ids with a non-hex suffix character are rejected"
 $pruned = Get-PrunedStateFields -Acknowledged @("KB1", "KB2", "KB3") -InstalledIds @("KB1", "KB2")
 Assert ($pruned.AcknowledgedKbs.Count -eq 2 -and $pruned.AcknowledgedKbs -contains "KB1" -and $pruned.AcknowledgedKbs -notcontains "KB3") "pruning drops KBs no longer installed"
 Assert ($src -notmatch 'pendingShows') "show-counting safety net fully removed"
@@ -291,14 +306,18 @@ Assert ((ConvertFrom-AckRequestPath -Path "/config/0123456789ab?mode=manual&secs
 Assert ($null -eq (ConvertFrom-AckRequestPath -Path "/evil/x")) "unknown paths are not converted to payloads"
 Assert ($null -eq (ConvertFrom-AckRequestPath -Path ("/ack/" + ("a" * 3000)))) "oversized request paths are rejected before parsing"
 function Invoke-TestAckRequest {
-    param([int]$Port, [string]$RequestLine)
-    $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $Port)
+    param($ListenerInfo, [string]$RequestLine, [string[]]$HeaderLines = @())
+    $hasHost = @($HeaderLines | Where-Object { $_ -like "Host:*" }).Count -gt 0
+    $allHeaders = @()
+    if (-not $hasHost) { $allHeaders += ("Host: 127.0.0.1:" + $ListenerInfo.Port) }
+    $allHeaders += $HeaderLines
+    $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $ListenerInfo.Port)
     try {
         $s = $c.GetStream()
-        $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestLine + "`r`n`r`n")
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestLine + "`r`n" + ($allHeaders -join "`r`n") + "`r`n`r`n")
         $s.Write($bytes, 0, $bytes.Length)
         $s.Flush()
-        $step = Invoke-AckListenerStep -ListenerInfo $ackL -WaitMs 100
+        $step = Invoke-AckListenerStep -ListenerInfo $ListenerInfo -WaitMs 100
         $buf = New-Object byte[] 8192
         $n = $s.Read($buf, 0, $buf.Length)
         return [pscustomobject]@{ Step = $step; Response = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n) }
@@ -306,22 +325,79 @@ function Invoke-TestAckRequest {
         $c.Close()
     }
 }
-$r1 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ping HTTP/1.1"
+$r1 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ping HTTP/1.1"
 Assert ($r1.Step -eq "continue") "the ping request keeps the listener alive"
 Assert ($r1.Response -match '^HTTP/1\.1 200') "the listener answers a plain HTTP request"
-Assert ($r1.Response -match 'Access-Control-Allow-Origin: \*') "responses carry CORS so the file:// report page can read them"
-$r2 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /evil HTTP/1.1"
+Assert ($r1.Response -match 'Access-Control-Allow-Origin: null') "responses carry the narrow CORS value a file:// page needs (Origin: null), not the wildcard"
+$r2 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /evil HTTP/1.1"
 Assert ($r2.Step -eq "continue" -and $r2.Response -match '^HTTP/1\.1 404') "unknown endpoints are rejected without stopping the listener"
 Write-State -OsInfo $osInfo -AcknowledgedKbs @() -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
-$r3 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ack/ffffffffffff?kbs=KB5127648&src=click HTTP/1.1"
+$r3 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ack/ffffffffffff?kbs=KB5127648&src=click HTTP/1.1"
 Assert ($r3.Step -eq "continue" -and $r3.Response -match '^HTTP/1\.1 409') "an ack with a foreign report id is rejected and the listener stays up"
-$r4 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /config/0123456789ab?mode=manual&secs=45 HTTP/1.1"
+$r4 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /config/0123456789ab?mode=manual&secs=45 HTTP/1.1"
 $cfgViaListener = Read-Config
 Assert ($r4.Step -eq "continue") "a config request is served without stopping the listener"
 Assert ($cfgViaListener.ackMode -eq "manual" -and $cfgViaListener.ackSeconds -eq 45) "config changes via the loopback endpoint are persisted"
-$r5 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ack/0123456789ab?kbs=KB5127648&src=click HTTP/1.1"
+$r5 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ack/0123456789ab?kbs=KB5127648&src=click HTTP/1.1"
 Assert ($r5.Step -eq "stop" -and $r5.Response -match '^HTTP/1\.1 200') "a successful ack stops the listener (its work is done)"
 $ackL.Listener.Stop()
+
+Write-Host "== 6d1b. /bye (page close) and listener lifetime =="
+$ackL2 = New-AckListener
+$r6 = Invoke-TestAckRequest -ListenerInfo $ackL2 -RequestLine "POST /bye HTTP/1.1"
+Assert ($r6.Step -eq "stop" -and $r6.Response -match '^HTTP/1\.1 200') "a POST /bye (what navigator.sendBeacon sends on pagehide) stops the listener"
+$ackL3 = New-AckListener
+$r7 = Invoke-TestAckRequest -ListenerInfo $ackL3 -RequestLine "GET /bye HTTP/1.1"
+Assert ($r7.Step -eq "stop" -and $r7.Response -match '^HTTP/1\.1 200') "GET /bye also stops the listener"
+$ackL4 = New-AckListener
+$r8 = Invoke-TestAckRequest -ListenerInfo $ackL4 -RequestLine "POST /ping HTTP/1.1"
+Assert ($r8.Step -eq "continue" -and $r8.Response -match '^HTTP/1\.1 405') "POST /ping is rejected with 405 (GET only) and the listener stays up"
+$r9 = Invoke-TestAckRequest -ListenerInfo $ackL4 -RequestLine "DELETE /bye HTTP/1.1"
+Assert ($r9.Step -eq "continue" -and $r9.Response -match '^HTTP/1\.1 405') "DELETE /bye is rejected with 405 (GET or POST only)"
+$r10 = Invoke-TestAckRequest -ListenerInfo $ackL4 -RequestLine "POST /ack/0123456789ab?kbs=KB5127648 HTTP/1.1"
+Assert ($r10.Step -eq "continue" -and $r10.Response -match '^HTTP/1\.1 405') "POST /ack is rejected with 405 (the page uses GET)"
+$ackL4.Listener.Stop()
+$ackL5 = New-AckListener
+Invoke-AckListener -ListenerInfo $ackL5 -MaxSeconds 1
+Assert ((Get-Content -Raw -Path $LogPath) -match 'timed out after 1 s without an acknowledgment') "the listener stops by itself when its lifetime elapses (timeout path)"
+Assert ($src -match [regex]::Escape('[int]$MaxSeconds = 7200')) "the default listener lifetime is 2 hours (7200 s), not 12"
+
+Write-Host "== 6d1c. Host/Origin validation, header limits, method allowlist =="
+$ackL6 = New-AckListener
+$h1 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Host: 127.0.0.1:1")
+Assert ($h1.Step -eq "continue" -and $h1.Response -match '^HTTP/1\.1 403') "a request with a wrong Host header (foreign origin) is rejected with 403"
+$h2 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Origin: https://evil.example")
+Assert ($h2.Step -eq "continue" -and $h2.Response -match '^HTTP/1\.1 403') "a request with a non-null Origin header (any web page) is rejected with 403"
+$h3 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Origin: null")
+Assert ($h3.Step -eq "continue" -and $h3.Response -match '^HTTP/1\.1 200') "a request with Origin: null (what a file:// report page sends) is accepted"
+$h4 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Host: ")
+Assert ($h4.Step -eq "continue" -and $h4.Response -match '^HTTP/1\.1 403') "a request without a Host header value is rejected with 403"
+$h5 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /ping HTTP/1.1" -HeaderLines @("Host: 127.0.0.1:" + $ackL6.Port, "Origin: NULL")
+Assert ($h5.Step -eq "continue" -and $h5.Response -match '^HTTP/1\.1 403') "the Origin check is ordinal: only the exact literal string 'null' is accepted"
+$c6 = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $ackL6.Port)
+try {
+    $s6 = $c6.GetStream()
+    $big = "GET /ping HTTP/1.1`r`nHost: 127.0.0.1:" + $ackL6.Port + "`r`nX-Big: " + ("a" * 9000) + "`r`n`r`n"
+    $b6 = [System.Text.Encoding]::ASCII.GetBytes($big)
+    $s6.Write($b6, 0, $b6.Length)
+    $s6.Flush()
+    $step6 = Invoke-AckListenerStep -ListenerInfo $ackL6 -WaitMs 100
+    $resp6 = ""
+    try {
+        $buf6 = New-Object byte[] 8192
+        $n6 = $s6.Read($buf6, 0, $buf6.Length)
+        $resp6 = [System.Text.Encoding]::ASCII.GetString($buf6, 0, $n6)
+    } catch { }
+} finally { $c6.Close() }
+Assert ($step6 -eq "continue" -and $resp6 -match '^HTTP/1\.1 400') "oversized request headers (over the 8 KB head limit) are rejected with 400"
+Assert ($src -notmatch 'Access-Control-Allow-Origin: \*') "the wildcard CORS header is gone from the source"
+Assert ((Get-Content -Raw -Path $LogPath) -match 'Rejected request to the mark-as-read endpoint') "a rejected Host/Origin request is logged as WARN"
+$cfgBefore = Read-Config
+$h7 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /config/ffffffffffff?mode=manual&secs=45 HTTP/1.1"
+$cfgAfter = Read-Config
+Assert ($h7.Step -eq "continue" -and $h7.Response -match '^HTTP/1\.1 409') "a /config request with a foreign report id is rejected (409), like acks"
+Assert ($cfgAfter.ackMode -eq $cfgBefore.ackMode -and $cfgAfter.ackSeconds -eq $cfgBefore.ackSeconds) "a rejected /config request changes nothing on disk"
+$ackL6.Listener.Stop()
 
 Write-Host "== 6d2. Ack feedback: page state + a never-silent confirmation for manual acks =="
 Assert ($src -match "Marked as read - thank you.") "successful ack is confirmed on the page (green bar state)"
@@ -401,10 +477,12 @@ Assert ($stableExe3 -eq $stableExe -and (Get-Content -Raw -Path $stableExe) -mat
 Assert ((Install-StableCopy -Path (Join-Path $keepDir "Windows-Update-Explainer.exe") -StableDir $homeDir -UnstableDirs @($dlDir)) -eq (Join-Path $keepDir "Windows-Update-Explainer.exe")) "a launch from a reliable folder is left where it is"
 $dlPs1 = Join-Path $dlDir "Update-Explainer.ps1"
 Set-Content -Path $dlPs1 -Value "fake ps1" -Encoding UTF8
-foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) { Set-Content -Path (Join-Path $dlDir $n) -Value ("fake " + $n) -Encoding UTF8 }
+foreach ($n in @("Update-Explainer.bat", "features.json")) { Set-Content -Path (Join-Path $dlDir $n) -Value ("fake " + $n) -Encoding UTF8 }
 $stablePs1 = Install-StableCopy -Path $dlPs1 -StableDir $homeDir -UnstableDirs @($dlDir)
 Assert ($stablePs1 -eq (Join-Path $homeDir "Update-Explainer.ps1")) "a folder distribution from an unstable folder is copied into the stable folder"
 Assert ((Test-Path (Join-Path $homeDir "Update-Explainer.bat")) -and (Test-Path (Join-Path $homeDir "features.json"))) "the launcher and DB files are copied along with the script"
+Assert (-not (Test-Path (Join-Path $RepoRoot "app/Update-Explainer.vbs"))) "the .vbs launcher (a classic dropper signature) is gone from the repo"
+Assert ($src -notmatch 'Update-Explainer\.vbs') "the app no longer references the .vbs launcher anywhere"
 Assert ((Install-StableCopy -Path $dlPs1 -StableDir $dlDir -UnstableDirs @($dlDir)) -eq $dlPs1) "the stable dir being the launched dir is a no-op (no self-copy)"
 
 if ($PSVersionTable.Platform -eq "Win32NT") {
@@ -592,6 +670,12 @@ Assert ($htmlEvil -notmatch '<img src=x') "summary cannot inject tags"
 Assert ($htmlEvil -notmatch 'href="javascript:') "no javascript: hrefs rendered"
 Assert ($htmlEvil -notmatch 'msSettingsUri') "evil msSettingsUri dropped"
 Assert ($htmlEvil -match [regex]::Escape('&lt;b&gt;bold&lt;/b&gt;')) "known-issue title escaped"
+$evil.meta | Add-Member -MemberType NoteProperty -Name "latestAppVersion" -Value "999.0.0" -Force
+$evil.meta | Add-Member -MemberType NoteProperty -Name "downloadUrl" -Value "https://evil.example/payload.exe" -Force
+$evil.meta | Add-Member -MemberType NoteProperty -Name "changelog" -Value "evil changelog" -Force
+$htmlEvilUpd = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB9999999") -Db $evil -DbSource "remote" -State $null -ReportId "0123456789ab"
+Assert ($htmlEvilUpd -notmatch 'evil\.example') "the update banner drops a downloadUrl pointing outside the project repo"
+Assert ($htmlEvilUpd -match 'New version available') "the update banner still renders without the foreign download link"
 
 Write-Host "== 8. Embedded-DB marker present for Build-Exe.ps1 =="
 Assert ($src -match [regex]::Escape('$EmbeddedDbBase64 = ""')) "embedded DB marker line exists for packaging"

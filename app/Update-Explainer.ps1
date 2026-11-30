@@ -75,6 +75,12 @@ function Show-ConfirmPopup {
     }
 }
 
+function Test-AppDownloadUri {
+    param([string]$Uri)
+    if (-not (Test-SafeUri -Uri $Uri)) { return $false }
+    return $Uri.Trim().StartsWith("https://github.com/m-faccin/Windows-Update-Explainer/", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function Test-SafeUri {
     param([string]$Uri)
     if ([string]::IsNullOrWhiteSpace($Uri)) { return $false }
@@ -308,7 +314,7 @@ function Get-PrunedStateFields {
 function ConvertFrom-AckPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{8,64})(\?kbs=([A-Za-z0-9,%=]+))?(&src=(click|auto))?$') {
+    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{12}|[a-f0-9]{32})(\?kbs=([A-Za-z0-9,%=]+))?(&src=(click|auto))?$') {
         return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://ack/<id>?kbs=..."; ReportId = ""; Kbs = @(); Source = "" }
     }
     $rid = $Matches[1]
@@ -329,14 +335,10 @@ function ConvertFrom-AckPayload {
 }
 
 function New-ReportId {
-    param([string]$Input)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Input))
-        return ([System.BitConverter]::ToString($bytes) -replace "-", "").Substring(0, 12).ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
+    $bytes = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
 }
 
 function Limit-LogSize {
@@ -380,7 +382,7 @@ function Write-Config {
 function ConvertFrom-ConfigPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://config/([a-f0-9]{8,64})(\?(.+))?$') {
+    if ($p -notmatch '^wue-ack://config/([a-f0-9]{12}|[a-f0-9]{32})(\?(.+))?$') {
         return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://config/<report-id>?..."; Mode = ""; Seconds = -1; ReportId = "" }
     }
     $reportId = $Matches[1]
@@ -422,30 +424,44 @@ function New-AckListener {
     return [pscustomobject]@{ Listener = $listener; Port = $port }
 }
 
-function Read-AckHttpRequestLine {
-    param($Stream)
+function Read-AckHttpRequest {
+    param($Stream, [int]$MaxHeadBytes = 8192)
     try {
         $buffer = New-Object byte[] 4096
         $text = ""
         $Stream.ReadTimeout = 5000
-        while ($text.Length -lt 8192) {
-            $read = $Stream.Read($buffer, 0, $buffer.Length)
+        while ($text.Length -lt $MaxHeadBytes) {
+            $toRead = $buffer.Length
+            if (($MaxHeadBytes - $text.Length) -lt $toRead) { $toRead = $MaxHeadBytes - $text.Length }
+            $read = $Stream.Read($buffer, 0, $toRead)
             if ($read -le 0) { break }
             $text = $text + [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
             if ($text.Contains("`r`n`r`n")) { break }
         }
+        if (-not $text.Contains("`r`n`r`n")) { return $null }
         $lines = $text -split "`r`n"
-        if ($lines.Count -gt 0) { return $lines[0] }
-        return ""
+        $parts = $lines[0] -split " "
+        if ($parts.Count -ne 3 -or $parts[2] -notmatch '^HTTP/1\.[01]$') { return $null }
+        $headers = @{}
+        for ($i = 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -eq "") { break }
+            $colon = $lines[$i].IndexOf(":")
+            if ($colon -le 0) { return $null }
+            $name = $lines[$i].Substring(0, $colon).Trim().ToLowerInvariant()
+            $value = $lines[$i].Substring($colon + 1).Trim()
+            if ($headers.ContainsKey($name)) { return $null }
+            $headers[$name] = $value
+        }
+        return [pscustomobject]@{ Method = $parts[0].ToUpperInvariant(); Path = $parts[1]; Headers = $headers }
     } catch {
-        return ""
+        return $null
     }
 }
 
 function Write-AckHttpResponse {
     param($Stream, [int]$Status, [string]$Reason, [string]$Body)
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
-    $head = "HTTP/1.1 " + $Status + " " + $Reason + "`r`nContent-Type: text/plain; charset=utf-8`r`nContent-Length: " + $bodyBytes.Length + "`r`nCache-Control: no-store`r`nConnection: close`r`nAccess-Control-Allow-Origin: *`r`n`r`n"
+    $head = "HTTP/1.1 " + $Status + " " + $Reason + "`r`nContent-Type: text/plain; charset=utf-8`r`nContent-Length: " + $bodyBytes.Length + "`r`nCache-Control: no-store`r`nConnection: close`r`nAccess-Control-Allow-Origin: null`r`n`r`n"
     $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
     try {
         $Stream.Write($headBytes, 0, $headBytes.Length)
@@ -473,20 +489,43 @@ function Invoke-AckListenerStep {
         $client = $ListenerInfo.Listener.AcceptTcpClient()
         $client.ReceiveTimeout = 10000
         $stream = $client.GetStream()
-        $requestLine = Read-AckHttpRequestLine -Stream $stream
-        $path = ""
-        if ($requestLine -match '^GET[ \t]+([^ \t]+)[ \t]+HTTP') { $path = $Matches[1] }
-        if ($path -eq "") {
+        $req = Read-AckHttpRequest -Stream $stream
+        if ($null -eq $req) {
             Write-AckHttpResponse -Stream $stream -Status 400 -Reason "Bad Request" -Body "bad request"
             return "continue"
         }
+        $method = $req.Method
+        $path = $req.Path
+        $hostHeader = ""
+        if ($req.Headers.ContainsKey("host")) { $hostHeader = [string]$req.Headers["host"] }
+        $origin = ""
+        if ($req.Headers.ContainsKey("origin")) { $origin = [string]$req.Headers["origin"] }
+        $expectedHost = "127.0.0.1:" + $ListenerInfo.Port
+        $originOk = ($origin -eq "" -or [string]::Equals($origin, "null", [System.StringComparison]::Ordinal))
+        if (-not [string]::Equals($hostHeader, $expectedHost, [System.StringComparison]::OrdinalIgnoreCase) -or -not $originOk) {
+            Write-Log -Message ("Rejected request to the mark-as-read endpoint (Host='" + $hostHeader + "', Origin='" + $origin + "', expected Host=" + $expectedHost + " and Origin absent or 'null'); the report page is the only intended client") -Level "WARN"
+            Write-AckHttpResponse -Stream $stream -Status 403 -Reason "Forbidden" -Body "forbidden"
+            return "continue"
+        }
         if ($path -eq "/ping") {
+            if ($method -ne "GET") {
+                Write-AckHttpResponse -Stream $stream -Status 405 -Reason "Method Not Allowed" -Body "GET only"
+                return "continue"
+            }
             Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
             return "continue"
         }
         if ($path -eq "/bye") {
+            if ($method -ne "GET" -and $method -ne "POST") {
+                Write-AckHttpResponse -Stream $stream -Status 405 -Reason "Method Not Allowed" -Body "GET or POST"
+                return "continue"
+            }
             Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
             return "stop"
+        }
+        if ($method -ne "GET") {
+            Write-AckHttpResponse -Stream $stream -Status 405 -Reason "Method Not Allowed" -Body "GET only"
+            return "continue"
         }
         $payload = ConvertFrom-AckRequestPath -Path $path
         if ($null -eq $payload) {
@@ -504,12 +543,26 @@ function Invoke-AckListenerStep {
     } catch {
         return "continue"
     } finally {
-        if ($null -ne $client) { try { $client.Close() } catch { } }
+        if ($null -ne $client) {
+            try {
+                if ($null -ne $stream -and $stream.DataAvailable) {
+                    $drain = New-Object byte[] 4096
+                    $drained = 0
+                    while ($drained -lt 16384) {
+                        $r = $stream.Read($drain, 0, $drain.Length)
+                        if ($r -le 0) { break }
+                        $drained += $r
+                        if (-not $stream.DataAvailable) { break }
+                    }
+                }
+            } catch { }
+            try { $client.Close() } catch { }
+        }
     }
 }
 
 function Invoke-AckListener {
-    param($ListenerInfo, [int]$MaxSeconds = 43200)
+    param($ListenerInfo, [int]$MaxSeconds = 7200)
     $deadline = [DateTime]::UtcNow.AddSeconds($MaxSeconds)
     try {
         while ([DateTime]::UtcNow -lt $deadline) {
@@ -1027,7 +1080,7 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
             [void]$sb.AppendLine('<div class="update-card">')
             [void]$sb.AppendLine(('<h2>New version available: v{0}</h2>') -f (Esc $latestApp))
             if ($cl -ne "") { [void]$sb.AppendLine(('<p>Changelog: {0}</p>') -f (Esc $cl)) }
-            if ((Test-SafeUri -Uri $dl)) {
+            if ((Test-AppDownloadUri -Uri $dl)) {
                 [void]$sb.AppendLine((('<p><a class="btn" href="{0}" target="_blank" rel="noopener noreferrer">Download v{1}</a></p>') -f (Esc $dl), (Esc $latestApp)))
             } else {
                 [void]$sb.AppendLine('<p>Download it from the project repository releases page.</p>')
@@ -1293,7 +1346,7 @@ function Install-StableCopy {
         if ($replace) {
             Copy-Item -Path $Path -Destination $target -Force -ErrorAction Stop
             if ($isPs1) {
-                foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+                foreach ($n in @("Update-Explainer.bat", "features.json")) {
                     $c = Join-Path $srcDir $n
                     if (Test-Path $c) {
                         try { Copy-Item -Path $c -Destination (Join-Path $StableDir $n) -Force -ErrorAction Stop } catch { Write-Log -Message ("Could not copy " + $n + " to the permanent location: " + $_.Exception.Message) -Level "WARN" }
@@ -1440,7 +1493,7 @@ function Remove-OldAppFile {
         return
     }
     if ($Path.ToLowerInvariant().EndsWith(".ps1")) {
-        foreach ($n in @("Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+        foreach ($n in @("Update-Explainer.bat", "features.json")) {
             $p = Join-Path $dir $n
             if (Test-Path $p) {
                 try { Remove-Item -Path $p -Force -ErrorAction Stop; $deleted += $n } catch { Write-Log -Message ("Could not remove " + $p + ": " + $_.Exception.Message) -Level "WARN" }
@@ -1530,7 +1583,7 @@ function Remove-AppFiles {
         return $removed
     }
     $dir = Split-Path -Parent $Path
-    foreach ($n in @("Update-Explainer.ps1", "Update-Explainer.bat", "Update-Explainer.vbs", "features.json")) {
+    foreach ($n in @("Update-Explainer.ps1", "Update-Explainer.bat", "features.json")) {
         $p = Join-Path $dir $n
         if (Test-Path $p) {
             try {
@@ -1803,7 +1856,7 @@ try {
         Write-Log -Message "All installed updates are acknowledged; the report is not shown again (use -Force to rebuild anyway)"
         exit 0
     }
-    $reportId = New-ReportId -Input (($pendingKbIds -join ",") + "|" + $osInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+    $reportId = New-ReportId
     $recentReportIds = @(@($recentReportIds | Where-Object { $_ -ne "" }) + $reportId | Select-Object -Last 5)
     $ackListener = $null
     $ackPort = 0
