@@ -132,7 +132,7 @@ $EmbeddedDbBase64 = ""
 Write-Host "== 6. Render report (mock PC, real DB, skipped months) =="
 $osInfo = [pscustomobject]@{ DisplayVersion = "26H2"; Build = "26300"; UBR = $exp26300.Ubr; FullBuild = ("26300." + $exp26300.Ubr); Edition = "Professional"; IsWindows11 = $true; IsInsider = $false }
 $pendingIds = @("KB5127936", "KB5124012")
-$html = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab"
+$html = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab" -AckPort 54321
 Set-Content -Path (Join-Path $TestDir "report.html") -Value $html -Encoding UTF8
 
 Assert ($html -match '<html lang="en">') "html lang attribute"
@@ -163,20 +163,27 @@ Assert ($expectedStamp -ne "" -and $html.Contains("Feature DB last updated: " + 
 Assert ($html -match 'up to date with the latest known update') ("PC reported up to date (UBR " + $exp26300.Ubr + " >= latest known " + $exp26300.Ubr + ")")
 Assert ($html -match 'First run on this PC') "first-run notice"
 
-$html2 = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127648") }) -ReportId "0123456789ab"
+$html2 = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "bundled" -State ([pscustomobject]@{ acknowledgedKbs = @("KB5127648") }) -ReportId "0123456789ab" -AckPort 54321
 Assert ($html2 -match 'Waiting for your review:</strong> KB5127936, KB5124012') "pending-review notice lists KBs"
 
 Write-Host "== 6b. Acknowledgment UI in the report (default: automatic after 30 s) =="
 Assert ($html -match 'id="ackbar"') "ack bar present when pending updates exist"
-Assert ($html -match 'wue-ack://ack/0123456789ab\?kbs=KB5127936,KB5124012') "ack URL embeds report id + pending KBs"
-Assert ($html -match 'id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="wue-ack://ack/0123456789ab\?kbs=KB5127936,KB5124012" data-mode="auto" data-secs="30"') "ack bar carries only validated data attributes"
+Assert ($html -match [regex]::Escape('http://127.0.0.1:54321/ack/0123456789ab?kbs=KB5127936,KB5124012')) "ack URL targets the app's loopback endpoint with report id + pending KBs"
+Assert ($html -match [regex]::Escape('connect-src http://127.0.0.1:54321;')) "CSP allows the page to reach the loopback endpoint"
+Assert ($html -match 'id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="http://127.0.0.1:54321/ack/0123456789ab\?kbs=KB5127936,KB5124012" data-cfg-url="http://127.0.0.1:54321/config/0123456789ab" data-bye-url="http://127.0.0.1:54321/bye" data-mode="auto" data-secs="30"') "ack bar carries only validated data attributes"
+Assert ($html -notmatch 'wue-ack://') "the report page no longer references the wue-ack:// protocol at all"
+Assert ($html -match '<button id="ackbtn" class="btn" type="button">') "the ack button is a plain button (no navigation)"
+Assert ($src -match 'function New-AckListener') "the loopback listener exists"
+Assert ($src -match 'function Invoke-AckListener') "the listener accept loop exists"
+Assert ($src -notmatch 'function Register-AckProtocol') "the wue-ack:// protocol handler is no longer registered"
+Assert ($src -match 'function Remove-LegacyAckProtocol') "a legacy wue-ack:// handler is cleaned up instead"
 Assert ($html -match 'id="ackbtn"') "active 'I've read this' button present"
 Assert ($html -match 'marks itself as read automatically after 30 seconds') "auto banner explains the 30 s rule"
 Assert ($html -match 'Closing it before 30 seconds leaves the update waiting for review') "auto banner explains the close-before rule"
 Assert ($html -match 'aria-live="polite"') "ack status is aria-live"
 Assert ($html -match 'id="cfgmode"') "in-page mode selector present (changeable at any point)"
 Assert ($html -match '<option value="auto" selected>') "current mode preselected in the selector"
-Assert ($html -match [regex]::Escape("var u = 'wue-ack://config/' + rid + '?mode=' + sel.value + '&secs=' + num.value;")) "in-page control persists mode via wue-ack://config/<report-id>"
+Assert ($html -match [regex]::Escape("get(cfgUrl + '?mode=' + sel.value + '&secs=' + num.value")) "in-page control persists mode via the loopback config endpoint"
 Assert ($html -match 'data-report-id="0123456789ab"') "ack bar carries the report id for the config payload"
 Assert ($html -match [regex]::Escape("if (!rid) { st.textContent = 'Could not save: this page is missing its report id.")) "a page without a report id cannot save config"
 Assert ($html -notmatch "var url = '") "no server-generated code inside the ack script (fully static, CSP-hashable)"
@@ -192,11 +199,15 @@ $htmlNoPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @(
 Assert ($htmlNoPending -notmatch 'id="ackbar"') "no ack bar when nothing pending"
 Assert ($htmlNoPending -notmatch '<script') "no script at all when nothing pending"
 Assert ($htmlNoPending -match "script-src 'none'") "CSP forbids scripts entirely when nothing is pending"
-$htmlEvilPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB5127936", 'KB1";alert(1);//') -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab"
+$htmlEvilPending = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds @("KB5127936", 'KB1";alert(1);//') -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab" -AckPort 54321
 Assert ($htmlEvilPending -notmatch 'alert\(1\);//') "non-KB pending ids are filtered out of the ack URL"
+$htmlNoListener = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -ReportId "0123456789ab"
+Assert ($htmlNoListener -match 'data-ack-url=""') "when the loopback endpoint is unavailable the page carries an empty ack URL"
+Assert ($htmlNoListener -notmatch 'connect-src') "no connect-src is granted without a listener"
+Assert ($htmlNoListener -match [regex]::Escape("Could not reach the app (it is no longer running).")) "the page explains what to do when the app is gone"
 
 Write-Host "== 6c. Manual (active) ack mode =="
-$htmlManual = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "manual" -AckSeconds 10 -ReportId "0123456789ab"
+$htmlManual = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "manual" -AckSeconds 10 -ReportId "0123456789ab" -AckPort 54321
 Assert ($htmlManual -match 'data-mode="manual"') "manual mode baked into page"
 Assert ($htmlManual -match '<option value="manual" selected>') "manual option preselected"
 Assert ($htmlManual -match 'Click the button when you have read') "manual banner asks for the click"
@@ -216,7 +227,7 @@ Assert ($src -notmatch 'Write-Host') "no Write-Host anywhere: PS2EXE -noConsole 
 Assert ($src -match 'function Show-InfoPopup') "info popup helper exists"
 Assert ($htmlManual -match 'id="ackbtn"') "button still present in manual mode"
 Assert ($htmlManual.Contains("script-src 'sha256-")) "manual report also pins the script hash"
-$htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 45 -ReportId "0123456789ab"
+$htmlSecs = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingIds -Db $db -DbSource "remote" -State $null -AckMode "auto" -AckSeconds 45 -ReportId "0123456789ab" -AckPort 54321
 Assert ($htmlSecs -match 'data-secs="45"') "custom seconds baked into page"
 Assert ($htmlSecs -match 'after 45 seconds') "banner shows custom seconds"
 
@@ -272,6 +283,46 @@ Assert ($src -match '\[switch\]\$Uninstall') "CLI exposes -Uninstall"
 Assert ($src -match '\[string\]\$AckMode = ""') "CLI exposes -AckMode"
 Assert ($src -match '\[int\]\$AckSeconds = 0') "CLI exposes -AckSeconds"
 
+Write-Host "== 6d1. Loopback mark-as-read endpoint (replaces the wue-ack:// protocol handler) =="
+$ackL = New-AckListener
+Assert ($ackL.Port -gt 0) "New-AckListener binds an ephemeral loopback port"
+Assert ((ConvertFrom-AckRequestPath -Path "/ack/0123456789ab?kbs=KB5127936&src=click") -eq "wue-ack://ack/0123456789ab?kbs=KB5127936&src=click") "ack request path converts to the validated payload grammar"
+Assert ((ConvertFrom-AckRequestPath -Path "/config/0123456789ab?mode=manual&secs=30") -eq "wue-ack://config/0123456789ab?mode=manual&secs=30") "config request path converts to the validated payload grammar"
+Assert ($null -eq (ConvertFrom-AckRequestPath -Path "/evil/x")) "unknown paths are not converted to payloads"
+Assert ($null -eq (ConvertFrom-AckRequestPath -Path ("/ack/" + ("a" * 3000)))) "oversized request paths are rejected before parsing"
+function Invoke-TestAckRequest {
+    param([int]$Port, [string]$RequestLine)
+    $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $Port)
+    try {
+        $s = $c.GetStream()
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestLine + "`r`n`r`n")
+        $s.Write($bytes, 0, $bytes.Length)
+        $s.Flush()
+        $step = Invoke-AckListenerStep -ListenerInfo $ackL -WaitMs 100
+        $buf = New-Object byte[] 8192
+        $n = $s.Read($buf, 0, $buf.Length)
+        return [pscustomobject]@{ Step = $step; Response = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n) }
+    } finally {
+        $c.Close()
+    }
+}
+$r1 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ping HTTP/1.1"
+Assert ($r1.Step -eq "continue") "the ping request keeps the listener alive"
+Assert ($r1.Response -match '^HTTP/1\.1 200') "the listener answers a plain HTTP request"
+Assert ($r1.Response -match 'Access-Control-Allow-Origin: \*') "responses carry CORS so the file:// report page can read them"
+$r2 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /evil HTTP/1.1"
+Assert ($r2.Step -eq "continue" -and $r2.Response -match '^HTTP/1\.1 404') "unknown endpoints are rejected without stopping the listener"
+Write-State -OsInfo $osInfo -AcknowledgedKbs @() -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
+$r3 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ack/ffffffffffff?kbs=KB5127648&src=click HTTP/1.1"
+Assert ($r3.Step -eq "continue" -and $r3.Response -match '^HTTP/1\.1 409') "an ack with a foreign report id is rejected and the listener stays up"
+$r4 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /config/0123456789ab?mode=manual&secs=45 HTTP/1.1"
+$cfgViaListener = Read-Config
+Assert ($r4.Step -eq "continue") "a config request is served without stopping the listener"
+Assert ($cfgViaListener.ackMode -eq "manual" -and $cfgViaListener.ackSeconds -eq 45) "config changes via the loopback endpoint are persisted"
+$r5 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ack/0123456789ab?kbs=KB5127648&src=click HTTP/1.1"
+Assert ($r5.Step -eq "stop" -and $r5.Response -match '^HTTP/1\.1 200') "a successful ack stops the listener (its work is done)"
+$ackL.Listener.Stop()
+
 Write-Host "== 6d2. Ack feedback: page state + a never-silent confirmation for manual acks =="
 Assert ($src -match "Marked as read - thank you.") "successful ack is confirmed on the page (green bar state)"
 Assert ($src -match [regex]::Escape('if (-not $NoPopups -and $ackResult.Source -ne "auto") {')) "a manual ack always pops a visible confirmation even when the browser blocked the page script"
@@ -309,7 +360,7 @@ Assert ($dbMeta.latestAppVersion -eq "2.6.0") "feature DB announces the current 
 Assert ($src -match [regex]::Escape('$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Windows-Update-Explainer"')) "per-user uninstall key path defined (Settings > Apps reads it)"
 Assert ($src -match 'function Register-UninstallEntry') "Apps-installed entry writer exists"
 Assert ($src -match 'function Clear-UninstallEntry') "Apps-installed entry remover exists"
-Assert ($src -match "Register-AckProtocol\r?\n\s*Register-UninstallEntry") "registering the integration also registers the Apps-installed entry"
+Assert ($src -match "Remove-LegacyAckProtocol\r?\n\s*Register-UninstallEntry") "registering the integration also registers the Apps-installed entry"
 Assert ($src -match [regex]::Escape('$recordedInstall = Get-InstallRecord')) "uninstall captures the install record before clearing it (stable copy removal)"
 Assert ($src -match [regex]::Escape('if (Clear-UninstallEntry) { $done += "Installed-apps entry" }')) "uninstall removes the Apps-installed entry"
 Assert ($src -match [regex]::Escape('$extraPath -ine $ScriptPath')) "uninstall also removes the recorded permanent copy when it differs from the launched one"

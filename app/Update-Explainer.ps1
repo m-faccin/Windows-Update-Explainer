@@ -410,6 +410,121 @@ function ConvertFrom-ConfigPayload {
     return [pscustomobject]@{ Ok = $true; Error = ""; Mode = $mode; Seconds = $secs; ReportId = $reportId }
 }
 
+function New-AckListener {
+    $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = 0
+    try { $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port } catch { }
+    if ($port -le 0) {
+        try { $listener.Stop() } catch { }
+        throw "Could not determine the loopback port"
+    }
+    return [pscustomobject]@{ Listener = $listener; Port = $port }
+}
+
+function Read-AckHttpRequestLine {
+    param($Stream)
+    try {
+        $buffer = New-Object byte[] 4096
+        $text = ""
+        $Stream.ReadTimeout = 5000
+        while ($text.Length -lt 8192) {
+            $read = $Stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $text = $text + [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+            if ($text.Contains("`r`n`r`n")) { break }
+        }
+        $lines = $text -split "`r`n"
+        if ($lines.Count -gt 0) { return $lines[0] }
+        return ""
+    } catch {
+        return ""
+    }
+}
+
+function Write-AckHttpResponse {
+    param($Stream, [int]$Status, [string]$Reason, [string]$Body)
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    $head = "HTTP/1.1 " + $Status + " " + $Reason + "`r`nContent-Type: text/plain; charset=utf-8`r`nContent-Length: " + $bodyBytes.Length + "`r`nCache-Control: no-store`r`nConnection: close`r`nAccess-Control-Allow-Origin: *`r`n`r`n"
+    $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
+    try {
+        $Stream.Write($headBytes, 0, $headBytes.Length)
+        $Stream.Write($bodyBytes, 0, $bodyBytes.Length)
+        $Stream.Flush()
+    } catch { }
+}
+
+function ConvertFrom-AckRequestPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    if ($Path.Length -gt 2048) { return $null }
+    if ($Path -match '^/(ack|config)/') { return "wue-ack://" + $Path.Substring(1) }
+    return $null
+}
+
+function Invoke-AckListenerStep {
+    param($ListenerInfo, [int]$WaitMs = 250)
+    if (-not $ListenerInfo.Listener.Pending()) {
+        Start-Sleep -Milliseconds $WaitMs
+        return "continue"
+    }
+    $client = $null
+    try {
+        $client = $ListenerInfo.Listener.AcceptTcpClient()
+        $client.ReceiveTimeout = 10000
+        $stream = $client.GetStream()
+        $requestLine = Read-AckHttpRequestLine -Stream $stream
+        $path = ""
+        if ($requestLine -match '^GET[ \t]+([^ \t]+)[ \t]+HTTP') { $path = $Matches[1] }
+        if ($path -eq "") {
+            Write-AckHttpResponse -Stream $stream -Status 400 -Reason "Bad Request" -Body "bad request"
+            return "continue"
+        }
+        if ($path -eq "/ping") {
+            Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
+            return "continue"
+        }
+        if ($path -eq "/bye") {
+            Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
+            return "stop"
+        }
+        $payload = ConvertFrom-AckRequestPath -Path $path
+        if ($null -eq $payload) {
+            Write-AckHttpResponse -Stream $stream -Status 404 -Reason "Not Found" -Body "bad request"
+            return "continue"
+        }
+        $rc = Invoke-Ack -Payload $payload -NoPopups
+        if ($rc -eq 0) {
+            Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
+            if ($payload -match '^wue-ack://ack/') { return "stop" }
+            return "continue"
+        }
+        Write-AckHttpResponse -Stream $stream -Status 409 -Reason "Conflict" -Body "rejected"
+        return "continue"
+    } catch {
+        return "continue"
+    } finally {
+        if ($null -ne $client) { try { $client.Close() } catch { } }
+    }
+}
+
+function Invoke-AckListener {
+    param($ListenerInfo, [int]$MaxSeconds = 43200)
+    $deadline = [DateTime]::UtcNow.AddSeconds($MaxSeconds)
+    try {
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $step = Invoke-AckListenerStep -ListenerInfo $ListenerInfo -WaitMs 500
+            if ($step -eq "stop") {
+                Write-Log -Message ("Mark-as-read endpoint on 127.0.0.1:" + $ListenerInfo.Port + " closed (the report was acknowledged or its page was closed)")
+                return
+            }
+        }
+        Write-Log -Message ("Mark-as-read endpoint on 127.0.0.1:" + $ListenerInfo.Port + " timed out after " + $MaxSeconds + " s without an acknowledgment") -Level "WARN"
+    } finally {
+        try { $ListenerInfo.Listener.Stop() } catch { }
+    }
+}
+
 function Test-RemoteDb {
     param([string]$RawJson, $Candidate, [int]$MaxBytes = 300000)
     if ([string]::IsNullOrWhiteSpace($RawJson)) { return $false }
@@ -681,6 +796,8 @@ $AckScript = @'
   var bar = document.getElementById('ackbar');
   if (!bar) { return; }
   var url = bar.getAttribute('data-ack-url');
+  var cfgUrl = bar.getAttribute('data-cfg-url');
+  var byeUrl = bar.getAttribute('data-bye-url');
   var mode = bar.getAttribute('data-mode') === 'manual' ? 'manual' : 'auto';
   var secs0 = parseInt(bar.getAttribute('data-secs'), 10);
   if (isNaN(secs0) || secs0 < 3 || secs0 > 3600) { secs0 = 30; }
@@ -690,29 +807,54 @@ $AckScript = @'
   var sel = document.getElementById('cfgmode');
   var num = document.getElementById('cfgsecs');
   var done = false;
+  var busy = false;
   var warnOnClose = (mode === 'manual');
+  function offline() {
+    st.textContent = 'Could not reach the app (it is no longer running). Run the app again for a fresh report; in automatic mode it marks itself as read on its own.';
+  }
+  function get(u, ok, fail) {
+    try {
+      fetch(u, { method: 'GET', cache: 'no-store' }).then(function (r) { if (r.ok) { ok(); } else { fail(r.status); } }).catch(function () { fail(0); });
+    } catch (e) { fail(0); }
+  }
   function ack(src) {
-    if (done) { return; }
-    done = true;
-    warnOnClose = false;
-    try { document.title = '\u2713 ' + document.title; } catch (e) {}
-    st.textContent = 'Marked as read. You can close this page.';
-    if (txt) { txt.textContent = 'Marked as read - thank you.'; }
-    if (btn) { btn.removeAttribute('href'); btn.textContent = '\u2713 Marked as read'; btn.setAttribute('aria-disabled', 'true'); }
-    if (bar) { bar.className = bar.className + ' acked'; }
+    if (done || busy) { return; }
     if (!src) { src = 'click'; }
-    try { window.location.href = url + '&src=' + src; } catch (e) {}
+    if (!url) { offline(); return; }
+    busy = true;
+    st.textContent = 'Marking this report as read...';
+    get(url + '&src=' + src, function () {
+      done = true;
+      busy = false;
+      warnOnClose = false;
+      try { document.title = '\u2713 ' + document.title; } catch (e) {}
+      st.textContent = 'Marked as read. You can close this page.';
+      if (txt) { txt.textContent = 'Marked as read - thank you.'; }
+      if (btn) { btn.textContent = '\u2713 Marked as read'; btn.disabled = true; btn.setAttribute('aria-disabled', 'true'); }
+      if (bar) { bar.className = bar.className + ' acked'; }
+    }, function (code) {
+      busy = false;
+      if (code === 409) {
+        st.textContent = 'This report was superseded by a newer one. Run the app again for the fresh report and use its button; the updates stay listed until then.';
+      } else {
+        offline();
+      }
+    });
   }
   if (btn) { btn.addEventListener('click', function (ev) { ev.preventDefault(); ack('click'); }); }
   function saveCfg() {
     var rid = bar.getAttribute('data-report-id');
     if (!rid) { st.textContent = 'Could not save: this page is missing its report id. Open a fresh report and change the mode there.'; return; }
-    var u = 'wue-ack://config/' + rid + '?mode=' + sel.value + '&secs=' + num.value;
-    st.textContent = 'Saved: future reports will use "' + sel.value + '" mode' + (sel.value === 'auto' ? ' (' + num.value + ' s)' : '') + '.';
-    try { window.location.href = u; } catch (e) {}
+    if (!cfgUrl) { offline(); return; }
+    get(cfgUrl + '?mode=' + sel.value + '&secs=' + num.value, function () {
+      st.textContent = 'Saved: future reports will use "' + sel.value + '" mode' + (sel.value === 'auto' ? ' (' + num.value + ' s)' : '') + '.';
+    }, function () { offline(); });
   }
   if (sel) { sel.addEventListener('change', saveCfg); }
   if (num) { num.addEventListener('change', saveCfg); }
+  window.addEventListener('pagehide', function () {
+    if (byeUrl) { try { navigator.sendBeacon(byeUrl); } catch (e) {} }
+  });
   window.addEventListener('beforeunload', function (ev) {
     if (!warnOnClose) { return; }
     ev.preventDefault();
@@ -744,7 +886,7 @@ function Get-InlineScriptHash {
 }
 
 function New-ReportHtml {
-    param($OsInfo, $KbList, $PendingKbIds, $Db, [string]$DbSource, $State, [string]$AckMode = "auto", [int]$AckSeconds = 30, [string]$ReportId)
+    param($OsInfo, $KbList, $PendingKbIds, $Db, [string]$DbSource, $State, [string]$AckMode = "auto", [int]$AckSeconds = 30, [string]$ReportId, [int]$AckPort = 0)
     $ackModeSafe = "auto"
     if ($AckMode -eq "manual") { $ackModeSafe = "manual" }
     $ackSecsSafe = 30
@@ -753,8 +895,10 @@ function New-ReportHtml {
         if ($n -ge 3 -and $n -le 3600) { $ackSecsSafe = $n }
     } catch { }
     $scriptCsp = "script-src 'none'"
+    $connectCsp = ""
     if (@($PendingKbIds | Where-Object { $_ -match '^KB\d+$' }).Count -gt 0) {
         $scriptCsp = "script-src 'sha256-" + (Get-InlineScriptHash) + "'"
+        if ($AckPort -gt 0 -and $AckPort -le 65535) { $connectCsp = " connect-src http://127.0.0.1:" + $AckPort + ";" }
     }
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('<!DOCTYPE html>')
@@ -762,7 +906,7 @@ function New-ReportHtml {
     [void]$sb.AppendLine('<head>')
     [void]$sb.AppendLine('<meta charset="utf-8">')
     [void]$sb.AppendLine('<meta name="viewport" content="width=device-width, initial-scale=1">')
-    [void]$sb.AppendLine(('<meta http-equiv="Content-Security-Policy" content="default-src ''none''; ' + $scriptCsp + '; style-src ''unsafe-inline''; base-uri ''none''; form-action ''none''">'))
+    [void]$sb.AppendLine(('<meta http-equiv="Content-Security-Policy" content="default-src ''none''; ' + $scriptCsp + '; style-src ''unsafe-inline'';' + $connectCsp + ' base-uri ''none''; form-action ''none''">'))
     [void]$sb.AppendLine('<title>Windows Update Explainer report</title>')
     [void]$sb.AppendLine(@'
 <style>
@@ -804,7 +948,7 @@ h2.sec { font-size: 18px; border-bottom: 2px solid #0f3d6e; padding-bottom: 6px;
 .card p { font-size: 14px; line-height: 1.45; margin: 8px 0; }
 .badge { display: inline-block; background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; font-size: 12px; border-radius: 999px; padding: 2px 10px; margin-bottom: 6px; }
 .card-links { margin-top: 6px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-.btn { background: #0f3d6e; color: #fff; text-decoration: none; font-size: 13px; border-radius: 8px; padding: 6px 12px; display: inline-block; transition: background 0.15s ease; }
+.btn { background: #0f3d6e; color: #fff; text-decoration: none; font-size: 13px; border-radius: 8px; padding: 6px 12px; display: inline-block; transition: background 0.15s ease; border: 0; cursor: pointer; font-family: inherit; }
 .btn:hover { background: #155a9e; }
 .srclink { font-size: 13px; color: #1d4ed8; }
 .issue { border-left: 4px solid #f59e0b; background: #fffbeb; border-radius: 6px; padding: 10px 14px; margin: 10px 0; font-size: 14px; }
@@ -995,7 +1139,14 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
     $safePending = @($PendingKbIds | Where-Object { $_ -match '^KB\d+$' })
     if ($safePending.Count -gt 0 -and $ReportId -ne "") {
         $ackKbs = (@($safePending | Select-Object -First $MaxKbsInReport)) -join ","
-        $ackUrl = "wue-ack://ack/" + $ReportId + "?kbs=" + $ackKbs
+        $ackUrl = ""
+        $cfgUrl = ""
+        $byeUrl = ""
+        if ($AckPort -gt 0 -and $AckPort -le 65535) {
+            $ackUrl = "http://127.0.0.1:" + $AckPort + "/ack/" + $ReportId + "?kbs=" + $ackKbs
+            $cfgUrl = "http://127.0.0.1:" + $AckPort + "/config/" + $ReportId
+            $byeUrl = "http://127.0.0.1:" + $AckPort + "/bye"
+        }
         $ackText = "Review the updates above. Click the button when you have read this report to mark it as read. Closing the page before that leaves the update waiting for review."
         if ($ackModeSafe -eq "auto") {
             $ackText = "Review the updates above. This page marks itself as read automatically after " + $ackSecsSafe + " seconds, or when you click the button. Closing it before " + $ackSecsSafe + " seconds leaves the update waiting for review."
@@ -1003,9 +1154,9 @@ footer { margin-top: 28px; font-size: 12px; color: #4b5563; border-top: 1px soli
         $selAuto = ""
         $selManual = ""
         if ($ackModeSafe -eq "manual") { $selManual = " selected" } else { $selAuto = " selected" }
-        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '" data-report-id="' + $ReportId + '">'))
+        [void]$sb.AppendLine(('<div id="ackbar" role="region" aria-label="Mark this report as read" data-ack-url="' + $ackUrl + '" data-cfg-url="' + $cfgUrl + '" data-bye-url="' + $byeUrl + '" data-mode="' + $ackModeSafe + '" data-secs="' + $ackSecsSafe + '" data-report-id="' + $ReportId + '">'))
         [void]$sb.AppendLine(('<span id="acktext">' + (Esc $ackText) + '</span>'))
-        [void]$sb.AppendLine(('<a id="ackbtn" class="btn" href="' + $ackUrl + '">I''ve read this - mark as read</a>'))
+        [void]$sb.AppendLine(('<button id="ackbtn" class="btn" type="button">I''ve read this - mark as read</button>'))
         [void]$sb.AppendLine('<span id="ackstatus" aria-live="polite"></span>')
         [void]$sb.AppendLine(('<span class="cfg">Future reports: <select id="cfgmode" aria-label="Acknowledgment mode for future reports"><option value="auto"' + $selAuto + '>automatic</option><option value="manual"' + $selManual + '>manual</option></select> after <input id="cfgsecs" type="number" min="3" max="3600" aria-label="Seconds before automatic acknowledgment" value="' + $ackSecsSafe + '"> s</span>'))
         [void]$sb.AppendLine('</div>')
@@ -1039,25 +1190,22 @@ function Register-StartupTask {
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
 }
 
-function Register-AckProtocol {
-    $root = "HKCU:\Software\Classes\wue-ack"
-    New-Item -Path $root -Force | Out-Null
-    Set-ItemProperty -Path $root -Name "(Default)" -Value "URL:Windows Update Explainer acknowledgement" -ErrorAction Stop
-    Set-ItemProperty -Path $root -Name "URL Protocol" -Value "" -ErrorAction Stop
-    $cmdKey = $root + "\shell\open\command"
-    New-Item -Path $cmdKey -Force | Out-Null
-    if ($ScriptPath.ToLowerInvariant().EndsWith(".exe")) {
-        $cmd = '"' + $ScriptPath + '" -Ack "%1"'
-    } else {
-        $cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $ScriptPath + '" -Ack "%1"'
+function Remove-LegacyAckProtocol {
+    if (-not (Test-RegistryProvider)) { return }
+    try {
+        if (Test-Path "HKCU:\Software\Classes\wue-ack") {
+            Remove-Item -Path "HKCU:\Software\Classes\wue-ack" -Recurse -Force -ErrorAction Stop
+            Write-Log -Message "Removed the legacy wue-ack:// protocol handler from an earlier version (report pages now talk to the app's own loopback endpoint)"
+        }
+    } catch {
+        Write-Log -Message ("Could not remove the legacy wue-ack:// protocol handler: " + $_.Exception.Message) -Level "WARN"
     }
-    Set-ItemProperty -Path $cmdKey -Name "(Default)" -Value $cmd -ErrorAction Stop
 }
 
 function Register-Integration {
     param([string]$TaskName)
     Register-StartupTask -TaskName $TaskName
-    Register-AckProtocol
+    Remove-LegacyAckProtocol
     Register-UninstallEntry
 }
 
@@ -1344,7 +1492,7 @@ function Invoke-UpgradeCleanup {
     }
     try {
         Register-Integration -TaskName $StartupTaskName
-        Write-Log -Message "Startup task and wue-ack:// handler now point at this version"
+        Write-Log -Message "Startup task now points at this version"
     } catch {
         Write-Log -Message ("Could not re-point the integration at this version: " + $_.Exception.Message) -Level "WARN"
     }
@@ -1602,7 +1750,7 @@ try {
             Register-Integration -TaskName $StartupTaskName
             $startupRegistered = $true
             $newlyRegistered = $true
-            Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot) + wue-ack:// protocol handler")
+            Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot); any legacy wue-ack:// protocol handler is removed")
         } catch {
             Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
         }
@@ -1657,7 +1805,20 @@ try {
     }
     $reportId = New-ReportId -Input (($pendingKbIds -join ",") + "|" + $osInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
     $recentReportIds = @(@($recentReportIds | Where-Object { $_ -ne "" }) + $reportId | Select-Object -Last 5)
-    $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingKbIds -Db $db -DbSource $dbResult.Source -State $state -AckMode $cfg.ackMode -AckSeconds $cfg.ackSeconds -ReportId $reportId
+    $ackListener = $null
+    $ackPort = 0
+    if ($pendingKbIds.Count -gt 0 -and -not $Quiet) {
+        try {
+            $ackListener = New-AckListener
+            $ackPort = $ackListener.Port
+            Write-Log -Message ("Mark-as-read endpoint listening on 127.0.0.1:" + $ackPort + " (the report page uses it; no external process is launched)")
+        } catch {
+            $ackListener = $null
+            $ackPort = 0
+            Write-Log -Message ("Could not start the mark-as-read endpoint: " + $_.Exception.Message + " (the report page will explain how to acknowledge without it)") -Level "WARN"
+        }
+    }
+    $reportHtml = New-ReportHtml -OsInfo $osInfo -KbList $kbList -PendingKbIds $pendingKbIds -Db $db -DbSource $dbResult.Source -State $state -AckMode $cfg.ackMode -AckSeconds $cfg.ackSeconds -ReportId $reportId -AckPort $ackPort
     Set-Content -Path $ReportPath -Value $reportHtml -Encoding UTF8
     Write-Log -Message ("Report written: " + $ReportPath + " (" + $pendingKbIds.Count + " update(s) waiting for review, report id " + $reportId + ")")
     if (-not $Boot -and -not $startupRegistered) {
@@ -1665,7 +1826,7 @@ try {
             Register-Integration -TaskName $StartupTaskName
             $startupRegistered = $true
             $newlyRegistered = $true
-            Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot) + wue-ack:// protocol handler; run once with -RegisterStartup to force re-registration")
+            Write-Log -Message ("Integration registered: logon task '" + $StartupTaskName + "' (runs with -Boot); any legacy wue-ack:// protocol handler is removed; run once with -RegisterStartup to force re-registration")
         } catch {
             Write-Log -Message ("Could not register integration: " + $_.Exception.Message) -Level "WARN"
         }
@@ -1681,6 +1842,9 @@ try {
     }
     if (-not $Quiet) {
         try { Invoke-Item -Path $ReportPath } catch { try { Start-Process -FilePath $ReportPath } catch { Write-Log -Message "Could not open report automatically; open report.html manually" -Level "WARN" } }
+    }
+    if ($null -ne $ackListener) {
+        Invoke-AckListener -ListenerInfo $ackListener
     }
     Write-Log -Message "Done"
     exit 0
