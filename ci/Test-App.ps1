@@ -83,7 +83,7 @@ Assert (Test-AppDownloadUri -Uri "https://github.com/m-faccin/Windows-Update-Exp
 Assert (-not (Test-AppDownloadUri -Uri "https://evil.example/Windows-Update-Explainer.exe")) "Test-AppDownloadUri blocks an update downloadUrl pointing at a foreign host"
 Assert (-not (Test-AppDownloadUri -Uri "https://github.com/evil/Windows-Update-Explainer/releases/download/x.exe")) "Test-AppDownloadUri blocks a GitHub URL outside the project repo"
 Assert (-not (Test-AppDownloadUri -Uri "https://github.com/m-faccin/Windows-Update-Explainer.evil/x")) "Test-AppDownloadUri blocks a look-alike repo prefix"
-Assert (Test-AppDownloadUri -Uri "https://SUPPORT.microsoft.com/help/KB5127648" -eq $false) "Test-AppDownloadUri stays stricter than Test-SafeUri (KB source links keep the broader https rule)"
+Assert (-not (Test-AppDownloadUri -Uri "https://SUPPORT.microsoft.com/help/KB5127648")) "Test-AppDownloadUri stays stricter than Test-SafeUri (KB source links keep the broader https rule)"
 
 Assert ((ConvertTo-MonthLabel -Key "2026-10") -eq "October 2026") "ConvertTo-MonthLabel 2026-10"
 Assert ((ConvertTo-MonthLabel -Key "2026-08") -eq "August 2026") "ConvertTo-MonthLabel 2026-08"
@@ -377,14 +377,17 @@ Assert ($h5.Step -eq "continue" -and $h5.Response -match '^HTTP/1\.1 403') "the 
 $c6 = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $ackL6.Port)
 try {
     $s6 = $c6.GetStream()
-    $big = "GET /ping HTTP/1.1`r`nHost: 127.0.0.1:" + $ackL6.Port + "`r`nX-Big: " + ("a" * 20000) + "`r`n`r`n"
+    $big = "GET /ping HTTP/1.1`r`nHost: 127.0.0.1:" + $ackL6.Port + "`r`nX-Big: " + ("a" * 9000) + "`r`n`r`n"
     $b6 = [System.Text.Encoding]::ASCII.GetBytes($big)
     $s6.Write($b6, 0, $b6.Length)
     $s6.Flush()
     $step6 = Invoke-AckListenerStep -ListenerInfo $ackL6 -WaitMs 100
-    $buf6 = New-Object byte[] 8192
-    $n6 = $s6.Read($buf6, 0, $buf6.Length)
-    $resp6 = [System.Text.Encoding]::ASCII.GetString($buf6, 0, $n6)
+    $resp6 = ""
+    try {
+        $buf6 = New-Object byte[] 8192
+        $n6 = $s6.Read($buf6, 0, $buf6.Length)
+        $resp6 = [System.Text.Encoding]::ASCII.GetString($buf6, 0, $n6)
+    } catch { }
 } finally { $c6.Close() }
 Assert ($step6 -eq "continue" -and $resp6 -match '^HTTP/1\.1 400') "oversized request headers (over the 8 KB head limit) are rejected with 400"
 Assert ($src -notmatch 'Access-Control-Allow-Origin: \*') "the wildcard CORS header is gone from the source"

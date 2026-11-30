@@ -496,14 +496,14 @@ function Invoke-AckListenerStep {
         }
         $method = $req.Method
         $path = $req.Path
-        $host = ""
-        if ($req.Headers.ContainsKey("host")) { $host = [string]$req.Headers["host"] }
+        $hostHeader = ""
+        if ($req.Headers.ContainsKey("host")) { $hostHeader = [string]$req.Headers["host"] }
         $origin = ""
         if ($req.Headers.ContainsKey("origin")) { $origin = [string]$req.Headers["origin"] }
         $expectedHost = "127.0.0.1:" + $ListenerInfo.Port
         $originOk = ($origin -eq "" -or [string]::Equals($origin, "null", [System.StringComparison]::Ordinal))
-        if (-not [string]::Equals($host, $expectedHost, [System.StringComparison]::OrdinalIgnoreCase) -or -not $originOk) {
-            Write-Log -Message ("Rejected request to the mark-as-read endpoint (Host='" + $host + "', Origin='" + $origin + "', expected Host=" + $expectedHost + " and Origin absent or 'null'); the report page is the only intended client") -Level "WARN"
+        if (-not [string]::Equals($hostHeader, $expectedHost, [System.StringComparison]::OrdinalIgnoreCase) -or -not $originOk) {
+            Write-Log -Message ("Rejected request to the mark-as-read endpoint (Host='" + $hostHeader + "', Origin='" + $origin + "', expected Host=" + $expectedHost + " and Origin absent or 'null'); the report page is the only intended client") -Level "WARN"
             Write-AckHttpResponse -Stream $stream -Status 403 -Reason "Forbidden" -Body "forbidden"
             return "continue"
         }
