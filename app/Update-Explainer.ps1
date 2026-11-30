@@ -308,7 +308,7 @@ function Get-PrunedStateFields {
 function ConvertFrom-AckPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{8,64})(\?kbs=([A-Za-z0-9,%=]+))?(&src=(click|auto))?$') {
+    if ($p -notmatch '^wue-ack://ack/([a-f0-9]{12}|[a-f0-9]{32})(\?kbs=([A-Za-z0-9,%=]+))?(&src=(click|auto))?$') {
         return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://ack/<id>?kbs=..."; ReportId = ""; Kbs = @(); Source = "" }
     }
     $rid = $Matches[1]
@@ -329,14 +329,10 @@ function ConvertFrom-AckPayload {
 }
 
 function New-ReportId {
-    param([string]$Input)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Input))
-        return ([System.BitConverter]::ToString($bytes) -replace "-", "").Substring(0, 12).ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
+    $bytes = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
 }
 
 function Limit-LogSize {
@@ -380,7 +376,7 @@ function Write-Config {
 function ConvertFrom-ConfigPayload {
     param([string]$Payload)
     $p = $Payload.Trim().Trim('"').Trim("'")
-    if ($p -notmatch '^wue-ack://config/([a-f0-9]{8,64})(\?(.+))?$') {
+    if ($p -notmatch '^wue-ack://config/([a-f0-9]{12}|[a-f0-9]{32})(\?(.+))?$') {
         return [pscustomobject]@{ Ok = $false; Error = "payload does not match wue-ack://config/<report-id>?..."; Mode = ""; Seconds = -1; ReportId = "" }
     }
     $reportId = $Matches[1]
@@ -1819,7 +1815,7 @@ try {
         Write-Log -Message "All installed updates are acknowledged; the report is not shown again (use -Force to rebuild anyway)"
         exit 0
     }
-    $reportId = New-ReportId -Input (($pendingKbIds -join ",") + "|" + $osInfo.FullBuild + "|" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+    $reportId = New-ReportId
     $recentReportIds = @(@($recentReportIds | Where-Object { $_ -ne "" }) + $reportId | Select-Object -Last 5)
     $ackListener = $null
     $ackPort = 0

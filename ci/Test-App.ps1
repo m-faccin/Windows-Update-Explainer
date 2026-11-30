@@ -273,9 +273,18 @@ Set-Content -Path $ConfigPath -Value '{"ackMode":"weird","ackSeconds":99999}' -E
 $cfgInvalid = Read-Config
 Assert ($cfgInvalid.ackMode -eq "auto" -and $cfgInvalid.ackSeconds -eq 30) "out-of-range config values fall back to defaults"
 Remove-Item -Path $ConfigPath -Force
-$rid1 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
-$rid2 = New-ReportId -Input "KB1|26300.1|2026-01-01 00:00:00"
-Assert ($rid1 -match '^[a-f0-9]{12}$' -and $rid1 -eq $rid2) "New-ReportId is 12 hex chars and deterministic"
+$rid1 = New-ReportId
+$rid2 = New-ReportId
+Assert ($rid1 -match '^[a-f0-9]{32}$') "New-ReportId is 32 hex chars (128-bit)"
+Assert ($rid1 -ne $rid2) "New-ReportId is random, not derived from guessable input"
+$rids = @(1..20 | ForEach-Object { New-ReportId })
+Assert (@($rids | Select-Object -Unique).Count -eq 20) "New-ReportId is unique across 20 draws"
+$aOld = ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789ab?kbs=KB5127648&src=click'
+Assert ($aOld.Ok -and $aOld.ReportId -eq "0123456789ab") "old 12-hex report ids (stored in state.json by earlier versions) still parse in ack payloads"
+$cOld = ConvertFrom-ConfigPayload -Payload 'wue-ack://config/0123456789ab?mode=manual'
+Assert ($cOld.Ok -and $cOld.ReportId -eq "0123456789ab") "old 12-hex report ids still parse in config payloads"
+Assert (-not (ConvertFrom-AckPayload -Payload 'wue-ack://ack/0123456789abcdef?kbs=KB5127648').Ok) "ids that are neither 12 nor 32 hex chars are rejected"
+Assert (-not (ConvertFrom-AckPayload -Payload ('wue-ack://ack/' + ("f" * 32) + 'z?kbs=KB5127648')).Ok) "32-hex ids with a non-hex suffix character are rejected"
 $pruned = Get-PrunedStateFields -Acknowledged @("KB1", "KB2", "KB3") -InstalledIds @("KB1", "KB2")
 Assert ($pruned.AcknowledgedKbs.Count -eq 2 -and $pruned.AcknowledgedKbs -contains "KB1" -and $pruned.AcknowledgedKbs -notcontains "KB3") "pruning drops KBs no longer installed"
 Assert ($src -notmatch 'pendingShows') "show-counting safety net fully removed"
