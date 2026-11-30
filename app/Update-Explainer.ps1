@@ -543,7 +543,21 @@ function Invoke-AckListenerStep {
     } catch {
         return "continue"
     } finally {
-        if ($null -ne $client) { try { $client.Close() } catch { } }
+        if ($null -ne $client) {
+            try {
+                if ($null -ne $stream -and $stream.DataAvailable) {
+                    $drain = New-Object byte[] 4096
+                    $drained = 0
+                    while ($drained -lt 16384) {
+                        $r = $stream.Read($drain, 0, $drain.Length)
+                        if ($r -le 0) { break }
+                        $drained += $r
+                        if (-not $stream.DataAvailable) { break }
+                    }
+                }
+            } catch { }
+            try { $client.Close() } catch { }
+        }
     }
 }
 
