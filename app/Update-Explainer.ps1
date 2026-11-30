@@ -474,19 +474,35 @@ function Invoke-AckListenerStep {
         $client.ReceiveTimeout = 10000
         $stream = $client.GetStream()
         $requestLine = Read-AckHttpRequestLine -Stream $stream
+        $method = ""
         $path = ""
-        if ($requestLine -match '^GET[ \t]+([^ \t]+)[ \t]+HTTP') { $path = $Matches[1] }
+        if ($requestLine -match '^([A-Za-z]+)[ \t]+([^ \t]+)[ \t]+HTTP') {
+            $method = $Matches[1].ToUpperInvariant()
+            $path = $Matches[2]
+        }
         if ($path -eq "") {
             Write-AckHttpResponse -Stream $stream -Status 400 -Reason "Bad Request" -Body "bad request"
             return "continue"
         }
         if ($path -eq "/ping") {
+            if ($method -ne "GET") {
+                Write-AckHttpResponse -Stream $stream -Status 405 -Reason "Method Not Allowed" -Body "GET only"
+                return "continue"
+            }
             Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
             return "continue"
         }
         if ($path -eq "/bye") {
+            if ($method -ne "GET" -and $method -ne "POST") {
+                Write-AckHttpResponse -Stream $stream -Status 405 -Reason "Method Not Allowed" -Body "GET or POST"
+                return "continue"
+            }
             Write-AckHttpResponse -Stream $stream -Status 200 -Reason "OK" -Body "ok"
             return "stop"
+        }
+        if ($method -ne "GET") {
+            Write-AckHttpResponse -Stream $stream -Status 405 -Reason "Method Not Allowed" -Body "GET only"
+            return "continue"
         }
         $payload = ConvertFrom-AckRequestPath -Path $path
         if ($null -eq $payload) {
@@ -509,7 +525,7 @@ function Invoke-AckListenerStep {
 }
 
 function Invoke-AckListener {
-    param($ListenerInfo, [int]$MaxSeconds = 43200)
+    param($ListenerInfo, [int]$MaxSeconds = 7200)
     $deadline = [DateTime]::UtcNow.AddSeconds($MaxSeconds)
     try {
         while ([DateTime]::UtcNow -lt $deadline) {

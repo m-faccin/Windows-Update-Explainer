@@ -291,14 +291,14 @@ Assert ((ConvertFrom-AckRequestPath -Path "/config/0123456789ab?mode=manual&secs
 Assert ($null -eq (ConvertFrom-AckRequestPath -Path "/evil/x")) "unknown paths are not converted to payloads"
 Assert ($null -eq (ConvertFrom-AckRequestPath -Path ("/ack/" + ("a" * 3000)))) "oversized request paths are rejected before parsing"
 function Invoke-TestAckRequest {
-    param([int]$Port, [string]$RequestLine)
-    $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $Port)
+    param($ListenerInfo, [string]$RequestLine)
+    $c = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $ListenerInfo.Port)
     try {
         $s = $c.GetStream()
         $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestLine + "`r`n`r`n")
         $s.Write($bytes, 0, $bytes.Length)
         $s.Flush()
-        $step = Invoke-AckListenerStep -ListenerInfo $ackL -WaitMs 100
+        $step = Invoke-AckListenerStep -ListenerInfo $ListenerInfo -WaitMs 100
         $buf = New-Object byte[] 8192
         $n = $s.Read($buf, 0, $buf.Length)
         return [pscustomobject]@{ Step = $step; Response = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n) }
@@ -306,22 +306,42 @@ function Invoke-TestAckRequest {
         $c.Close()
     }
 }
-$r1 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ping HTTP/1.1"
+$r1 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ping HTTP/1.1"
 Assert ($r1.Step -eq "continue") "the ping request keeps the listener alive"
 Assert ($r1.Response -match '^HTTP/1\.1 200') "the listener answers a plain HTTP request"
 Assert ($r1.Response -match 'Access-Control-Allow-Origin: \*') "responses carry CORS so the file:// report page can read them"
-$r2 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /evil HTTP/1.1"
+$r2 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /evil HTTP/1.1"
 Assert ($r2.Step -eq "continue" -and $r2.Response -match '^HTTP/1\.1 404') "unknown endpoints are rejected without stopping the listener"
 Write-State -OsInfo $osInfo -AcknowledgedKbs @() -RemoteDbStamp "" -LastReportId "0123456789ab" -StartupRegistered $false
-$r3 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ack/ffffffffffff?kbs=KB5127648&src=click HTTP/1.1"
+$r3 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ack/ffffffffffff?kbs=KB5127648&src=click HTTP/1.1"
 Assert ($r3.Step -eq "continue" -and $r3.Response -match '^HTTP/1\.1 409') "an ack with a foreign report id is rejected and the listener stays up"
-$r4 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /config/0123456789ab?mode=manual&secs=45 HTTP/1.1"
+$r4 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /config/0123456789ab?mode=manual&secs=45 HTTP/1.1"
 $cfgViaListener = Read-Config
 Assert ($r4.Step -eq "continue") "a config request is served without stopping the listener"
 Assert ($cfgViaListener.ackMode -eq "manual" -and $cfgViaListener.ackSeconds -eq 45) "config changes via the loopback endpoint are persisted"
-$r5 = Invoke-TestAckRequest -Port $ackL.Port -RequestLine "GET /ack/0123456789ab?kbs=KB5127648&src=click HTTP/1.1"
+$r5 = Invoke-TestAckRequest -ListenerInfo $ackL -RequestLine "GET /ack/0123456789ab?kbs=KB5127648&src=click HTTP/1.1"
 Assert ($r5.Step -eq "stop" -and $r5.Response -match '^HTTP/1\.1 200') "a successful ack stops the listener (its work is done)"
 $ackL.Listener.Stop()
+
+Write-Host "== 6d1b. /bye (page close) and listener lifetime =="
+$ackL2 = New-AckListener
+$r6 = Invoke-TestAckRequest -ListenerInfo $ackL2 -RequestLine "POST /bye HTTP/1.1"
+Assert ($r6.Step -eq "stop" -and $r6.Response -match '^HTTP/1\.1 200') "a POST /bye (what navigator.sendBeacon sends on pagehide) stops the listener"
+$ackL3 = New-AckListener
+$r7 = Invoke-TestAckRequest -ListenerInfo $ackL3 -RequestLine "GET /bye HTTP/1.1"
+Assert ($r7.Step -eq "stop" -and $r7.Response -match '^HTTP/1\.1 200') "GET /bye also stops the listener"
+$ackL4 = New-AckListener
+$r8 = Invoke-TestAckRequest -ListenerInfo $ackL4 -RequestLine "POST /ping HTTP/1.1"
+Assert ($r8.Step -eq "continue" -and $r8.Response -match '^HTTP/1\.1 405') "POST /ping is rejected with 405 (GET only) and the listener stays up"
+$r9 = Invoke-TestAckRequest -ListenerInfo $ackL4 -RequestLine "DELETE /bye HTTP/1.1"
+Assert ($r9.Step -eq "continue" -and $r9.Response -match '^HTTP/1\.1 405') "DELETE /bye is rejected with 405 (GET or POST only)"
+$r10 = Invoke-TestAckRequest -ListenerInfo $ackL4 -RequestLine "POST /ack/0123456789ab?kbs=KB5127648 HTTP/1.1"
+Assert ($r10.Step -eq "continue" -and $r10.Response -match '^HTTP/1\.1 405') "POST /ack is rejected with 405 (the page uses GET)"
+$ackL4.Listener.Stop()
+$ackL5 = New-AckListener
+Invoke-AckListener -ListenerInfo $ackL5 -MaxSeconds 1
+Assert ((Get-Content -Raw -Path $LogPath) -match 'timed out after 1 s without an acknowledgment') "the listener stops by itself when its lifetime elapses (timeout path)"
+Assert ($src -match [regex]::Escape('[int]$MaxSeconds = 7200')) "the default listener lifetime is 2 hours (7200 s), not 12"
 
 Write-Host "== 6d2. Ack feedback: page state + a never-silent confirmation for manual acks =="
 Assert ($src -match "Marked as read - thank you.") "successful ack is confirmed on the page (green bar state)"
