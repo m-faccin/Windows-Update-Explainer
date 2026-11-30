@@ -383,6 +383,11 @@ try {
 Assert ($step6 -eq "continue" -and $resp6 -match '^HTTP/1\.1 400') "oversized request headers (over the 8 KB head limit) are rejected with 400"
 Assert ($src -notmatch 'Access-Control-Allow-Origin: \*') "the wildcard CORS header is gone from the source"
 Assert ((Get-Content -Raw -Path $LogPath) -match 'Rejected request to the mark-as-read endpoint') "a rejected Host/Origin request is logged as WARN"
+$cfgBefore = Read-Config
+$h7 = Invoke-TestAckRequest -ListenerInfo $ackL6 -RequestLine "GET /config/ffffffffffff?mode=manual&secs=45 HTTP/1.1"
+$cfgAfter = Read-Config
+Assert ($h7.Step -eq "continue" -and $h7.Response -match '^HTTP/1\.1 409') "a /config request with a foreign report id is rejected (409), like acks"
+Assert ($cfgAfter.ackMode -eq $cfgBefore.ackMode -and $cfgAfter.ackSeconds -eq $cfgBefore.ackSeconds) "a rejected /config request changes nothing on disk"
 $ackL6.Listener.Stop()
 
 Write-Host "== 6d2. Ack feedback: page state + a never-silent confirmation for manual acks =="
