@@ -3,7 +3,7 @@
     "latestAppVersion": "2.6.0",
     "downloadUrl": "https://github.com/m-faccin/Windows-Update-Explainer/releases/latest/download/Windows-Update-Explainer.exe",
     "changelog": "Merge pull request #31 from m-faccin/vibe/skip-defender-dotnet-kbs-cd2c80",
-    "updatedAt": "2026-11-30T13:07:10Z"
+    "updatedAt": "2026-12-09T04:02:34Z"
   },
   "versions": {
     "26H2": {
@@ -780,6 +780,70 @@
           "category": "security",
           "msSettingsUri": null,
           "sourceUrl": "https://support.microsoft.com/help/5120240",
+          "gradualRollout": true
+        }
+      ],
+      "knownIssues": []
+    },
+    "KB5136483": {
+      "build": "22631.7714",
+      "date": "2026-11",
+      "cards": [
+        {
+          "id": "kb5136483-security-fix-for-cve-2026-33245",
+          "title": "Security update for CVE-2026-33245",
+          "summary": "Addresses a critical security vulnerability in the Windows kernel that could allow remote code execution. This out-of-band update fixes a flaw in memory handling that attackers could exploit via specially crafted network packets.",
+          "category": "security",
+          "msSettingsUri": null,
+          "sourceUrl": "https://support.microsoft.com/help/5136483",
+          "gradualRollout": false
+        }
+      ],
+      "knownIssues": []
+    },
+    "KB5135659": {
+      "build": "26300.10185",
+      "date": "2026-12",
+      "cards": [
+        {
+          "id": "hotpatch-kb5135659-security-update",
+          "title": "security update for windows 11 enterprise ltsc 2024",
+          "summary": "installs security improvements for windows 11 enterprise ltsc 2024 versions 26h2 25h2 and 24h2 without requiring a reboot by using hotpatch technology.",
+          "category": "security",
+          "msSettingsUri": null,
+          "sourceUrl": "https://support.microsoft.com/help/5135659",
+          "gradualRollout": true
+        }
+      ],
+      "knownIssues": []
+    },
+    "KB5135566": {
+      "build": "26300.10248",
+      "date": "2026-12",
+      "cards": [
+        {
+          "id": "kb5135566-security-cumulative-update-dec-2026",
+          "title": "December 2026 security update for Windows 11",
+          "summary": "This monthly cumulative update includes security fixes and non-security improvements for Windows 11 versions 26H1, 26H2, and 24H2. It addresses vulnerabilities and enhances system stability.",
+          "category": "security",
+          "msSettingsUri": null,
+          "sourceUrl": "https://support.microsoft.com/help/5135566",
+          "gradualRollout": true
+        }
+      ],
+      "knownIssues": []
+    },
+    "KB5135564": {
+      "build": "28000.3779",
+      "date": "2026-12",
+      "cards": [
+        {
+          "id": "kb5135564-security-updates",
+          "title": "Security updates for December 2026",
+          "summary": "This update includes all publicly documented security fixes for Windows 11 version 26H1. It also addresses several non-security issues found in previous updates.",
+          "category": "security",
+          "msSettingsUri": null,
+          "sourceUrl": "https://support.microsoft.com/help/5135564",
           "gradualRollout": true
         }
       ],
