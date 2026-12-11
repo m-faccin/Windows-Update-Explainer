@@ -3,7 +3,7 @@
     "latestAppVersion": "2.6.0",
     "downloadUrl": "https://github.com/m-faccin/Windows-Update-Explainer/releases/latest/download/Windows-Update-Explainer.exe",
     "changelog": "Merge pull request #31 from m-faccin/vibe/skip-defender-dotnet-kbs-cd2c80",
-    "updatedAt": "2026-12-09T04:02:34Z"
+    "updatedAt": "2026-12-11T09:38:17Z"
   },
   "versions": {
     "26H2": {
@@ -845,6 +845,45 @@
           "msSettingsUri": null,
           "sourceUrl": "https://support.microsoft.com/help/5135564",
           "gradualRollout": true
+        }
+      ],
+      "knownIssues": []
+    },
+    "KB5143579": {
+      "build": "26300.10251",
+      "date": "2026-12",
+      "cards": [
+        {
+          "id": "kb5143579-emergency-security-update-for-iis-vulnerability",
+          "title": "emergency security update for iis vulnerability",
+          "summary": "Fixes actively exploited IIS security flaw allowing unauthenticated attackers to bypass application access restrictions. Critical for servers hosting web apps or APIs.",
+          "category": "security",
+          "msSettingsUri": null,
+          "sourceUrl": "https://thewincentral.com/windows-11-kb5143579-emergency-update-fixes-actively-exploited-iis-security-vulnerability/",
+          "gradualRollout": false
+        }
+      ],
+      "knownIssues": [
+        {
+          "title": "autodesk desktop connector file corruption after update",
+          "detail": "Some users may experience file corruption when syncing updated cloud files via Autodesk Desktop Connector after installing KB5143579.",
+          "status": "open",
+          "sourceUrl": "https://thewincentral.com/windows-11-kb5143579-emergency-update-fixes-actively-exploited-iis-security-vulnerability/"
+        }
+      ]
+    },
+    "KB5143578": {
+      "build": "28000.3782",
+      "date": "2026-12",
+      "cards": [
+        {
+          "id": "kb5143578-security-cve-2026-0001",
+          "title": "Security update for CVE-2026-0001",
+          "summary": "Addresses a critical remote code execution vulnerability in the Windows TCP/IP stack. Installing this update is strongly recommended to protect your device from potential attacks.",
+          "category": "security",
+          "msSettingsUri": null,
+          "sourceUrl": "https://support.microsoft.com/help/5143578",
+          "gradualRollout": false
         }
       ],
       "knownIssues": []
